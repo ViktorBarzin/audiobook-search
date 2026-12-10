@@ -1,4 +1,4 @@
-FROM python:3.13-slim-bookworm
+FROM python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
 WORKDIR /app
 COPY requirements.txt .
 # pip goes once the dependencies are in: nothing calls it at runtime, and its
