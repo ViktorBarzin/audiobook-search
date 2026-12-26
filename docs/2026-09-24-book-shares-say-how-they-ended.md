@@ -107,7 +107,7 @@ line says which.
 
 - An upload ends three ways. Calibre-Web unreachable (its login, a 5xx or the
   connection fails) stops the job at once with code `calibre_down`: no further
-  downloads, no Stacks, no rescue.
+  downloads, no rescue.
 - A file Calibre-Web refuses makes way for the next file of the same book, up
   to three uploads.
 - A Kindle share of a PDF sends an EPUB (or AZW3/MOBI) of the same book when

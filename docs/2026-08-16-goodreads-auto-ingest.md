@@ -1,7 +1,15 @@
 # Goodreads → Calibre auto-ingest for Anca
 
-**Status:** built and live · **Date:** 2026-08-16, revised 2026-09-27 · **Owner:** Viktor
+**Status:** built and live · **Date:** 2026-08-16, revised 2026-09-27 and 2026-12-26 · **Owner:** Viktor
 **Repo:** `book-search` · **Namespace:** `ebooks`
+
+> [!NOTE]
+> **Sources since 2026-12-26.** Anna's Archive shut down for good on 2026-12-16, and a
+> copycat domain sells fake memberships, so every AA path is removed, along with Stacks
+> (which only pulled from AA) and MyAnonamouse. LibGen (libgen.li, the one mirror that still
+> answers) is the primary source. OceanofPDF is the fallback, asked only when LibGen has no
+> confident match; its pages come through FlareSolverr and its files through curl_cffi. The
+> sections below that describe Anna's Archive record the state of 2026-08 to 2026-12.
 
 ## What this delivers
 
@@ -102,7 +110,7 @@ book-search already uses can write to a public shelf owned by her user.
 | State store | Shared Postgres (`pg-cluster`, ns `dbaas`) |
 | Formats | epub preferred → azw3/mobi/fb2 → pdf last |
 | Languages | English only |
-| Anna's Archive | Domain list discovered dynamically from Wikipedia, then probed |
+| Second source | OceanofPDF, asked only when LibGen has no confident match (since 2026-12-26; Anna's Archive before, now closed) |
 | Blocked by IP | Retry through NordVPN egress; one hardcoded instance until nordvpn-as-a-service lands |
 | Reporting | `#alerts` only, and only when something happens |
 | Go-live gate | Replay the matcher over ~50 of her books and hand-check before downloads are enabled |
@@ -119,7 +127,7 @@ flowchart TD
     LG["LibGen<br/>fiction + non-fiction search, ads.php→get.php"]
     CL["Claude check<br/>claude-agent-service<br/>record, then file"]
     KI["Anca's Kindle<br/>via mail relay"]
-    AA["Anna's Archive<br/>domains via Wikipedia"]
+    OP["OceanofPDF<br/>via FlareSolverr, fallback only"]
     VPN["NordVPN egress<br/>gluetun UK, HTTP proxy"]
     BS["book-search /download<br/>dedupe → ingest dir"]
     CWA["Calibre-Web-Automated<br/>HTTP upload → library"]
@@ -130,11 +138,9 @@ flowchart TD
     P -->|"200: new items"| DB
     DB -->|"unseen only"| M
     M --> LG
-    M -.->|"when reachable"| AA
+    M -.->|"no confident LibGen match"| OP
     LG -.->|"blocked by IP"| VPN
-    AA -.->|"blocked by IP"| VPN
     VPN -.-> LG
-    VPN -.-> AA
     M -->|"confident match, up to 3"| BS
     M -->|"no match / refused"| DB
     BS <-->|"yes / no"| CL
@@ -221,6 +227,10 @@ retrying without redesigning anything.
 
 ## Anna's Archive and VPN egress
 
+This section records the plan of 2026-08-16. The Wikipedia domain discovery it describes
+was built and removed again on 2026-12-26, when Anna's Archive had closed and a copycat
+domain had been planted in that article.
+
 AA contributes nothing today, so the pipeline is designed to deliver its full value without
 it. Two pieces of work make it opportunistic rather than hardcoded:
 
@@ -250,13 +260,13 @@ outcome speaks:
 |---|---|
 | Downloaded | `📖 Title — Author → Anca's shelf + Kindle (epub, matched by isbn)`, plus a note when the Kindle send was skipped or failed |
 | Already held | `📚 Title — Author: already in Calibre, nothing to fetch` |
-| Not found | `🔎 Title — Author` + an Anna's Archive search link + the ISBN |
+| Not found | `🔎 Title — Author` + a libgen.li search link + the ISBN |
 | Refused by the Claude check | `🔎 Title — Author` + "Claude refused all N candidates (last: reason)" + the same link |
 | Given up after retries | `⚠️ Title — Author` + the same search link |
 
-The failure messages carry a ready-made Anna's Archive search because that is what
-happens next: AA only answers a person in a browser, so Viktor opens the link, finds the
-book by hand, and shares it back (see below). Repeated errors — a source down, the feed
+The failure messages carry a ready-made libgen.li search (title and author surname)
+because that is what happens next: Viktor opens the link in a browser, finds the book by
+hand, and shares its page back (see below). Repeated errors — a source down, the feed
 unreachable — are posted once and suppressed until the condition changes, so a broken
 dependency cannot produce a message every two minutes.
 
@@ -275,7 +285,7 @@ phone. Sharing the book's link is enough:
 ```
 POST https://book-search.viktorbarzin.me/api/download-url
 Header: X-Api-Key: <book_search_api_key>
-Body:   {"url": "<an Anna's Archive link, a libgen link, or the bare md5>"}
+Body:   {"url": "<a libgen link, an old Anna's Archive /md5/ link, or the bare md5>"}
 → {"job_id": "..."}   poll /api/download-status/<job_id> until "done"
 ```
 
@@ -284,8 +294,8 @@ hash — which serves files libgen's own search does not index, so this works fo
 pipeline itself could not find. Measured: accepted in 8s, in Calibre 23s later. Repeated
 shares of the same book collapse onto one job.
 
-Three things had to be fixed for this to work, all of them consequences of leaning on
-Anna's Archive, which does not answer us: the job used to give up when it could not read
+Three things had to be fixed for this to work in 2026-08, all of them consequences of
+leaning on Anna's Archive, which did not answer us: the job used to give up when it could not read
 AA's detail page (the md5 alone is enough), Stacks was asked before libgen and accepts a
 book it can never deliver, and the endpoint blocked for over a minute waiting out an AA
 metadata lookup that cannot succeed. Books arriving this way land in the shared library
@@ -403,9 +413,8 @@ The coverage it would add is real — *The Tokyo Zodiac Murders* is absent from 
 search, is found this way, and its md5 downloads from libgen's `get.php` (2,103,638
 bytes), which serves files libgen does not index. But a source that is available only in
 the minutes after someone solves a captcha would be unavailable on nearly every cycle, so
-the pipeline runs on libgen alone (Viktor's call, 2026-08-16). `backend/goodreads/
-annas_source.py` and its tests remain for ad-hoc lookups, and re-enabling it is one
-argument: `GoodreadsSync(..., fallback_source=AnnasSource())`.
+the pipeline ran on libgen alone (Viktor's call, 2026-08-16). Since 2026-12-26 the
+`fallback_source` slot holds OceanofPDF instead.
 
 **Measured latency**, from a clean single-poller run (Middlemarch, 768 KB epub): claimed
 at 3s, in Calibre at 40s, on her shelf at 43s. The stages are feed fetch 0.8s, ISBN

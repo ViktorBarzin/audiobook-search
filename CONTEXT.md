@@ -17,8 +17,15 @@ A book that appears on the wishlist after the pipeline started watching it. The
 books already there when it started are seeded and never fetched.
 _Avoid_: new book, backlog
 
+**Source**:
+Where candidates come from. LibGen is the primary source; OceanofPDF is the fallback,
+asked only when LibGen has no confident match.
+_Avoid_: mirror, site, provider
+
 **Candidate**:
 One downloadable file a source offers for an addition, described by its library record.
+A LibGen candidate is named by its file's md5; an OceanofPDF candidate by the md5 of its
+book page's URL.
 _Avoid_: result, hit, row
 
 **Confident match**:
@@ -60,7 +67,8 @@ naming its own recipient. It is a link share or a photo share.
 _Avoid_: shortcut download, manual ingest
 
 **Link share**:
-A share that starts from a book's page on Anna's Archive or libgen.
+A share that starts from a book's page on libgen.li, or a link or md5 naming one file.
+The phone browses libgen.li and shares the page; book-search fetches that file by its md5.
 _Avoid_: URL share, AA share
 
 **Photo share**:
