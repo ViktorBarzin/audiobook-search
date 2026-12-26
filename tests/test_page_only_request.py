@@ -14,8 +14,8 @@ output directly; the two that came back empty are the two that pass through a
 URL Encode action first. The shortcut drops that step.
 
 Independently of the shortcut, the server should not need the URL at all when
-the page is right there: an Anna's Archive detail page names its own md5 in
-every download link on it. That makes the flow survive any future variable that
+the page is right there: a book page names its own md5 in every download link
+on it. That makes the flow survive any future variable that
 fails to resolve, which is the failure mode this endpoint keeps hitting.
 """
 
@@ -23,24 +23,20 @@ import pytest
 from fastapi.testclient import TestClient
 
 import backend.main as bs_main
-from backend.annas import AnnasArchiveScraper
 
 MD5 = "5b6e6e722084ab2d8fdef68a30fe132b"
 OTHER_MD5 = "aaaaaaaabbbbbbbbccccccccdddddddd"
 
-# Shaped like the real detail page: the book's own md5 appears in several
-# download links, while a "related book" is linked once.
-AA_PAGE = f"""<!DOCTYPE html><html><head>
-  <title>Obviously Awesome - Anna's Archive</title>
-  <meta property="og:url" content="https://annas-archive.org/md5/{MD5}">
+# Shaped like a libgen.li page: the book's own md5 appears in several links,
+# while a related book is linked once.
+LIBGEN_PAGE = f"""<!DOCTYPE html><html><head>
+  <title>Library Genesis</title>
 </head><body>
-  <div class="text-3xl">Obviously Awesome</div>
-  <div class="italic">April Dunford</div>
-  <a href="/slow_download/{MD5}/0/0">Slow download</a>
-  <a href="/fast_download/{MD5}/0/0">Fast download</a>
-  <a href="https://libgen.li/ads.php?md5={MD5}">Libgen.li</a>
-  <h3>Readers also enjoyed</h3>
-  <a href="/md5/{OTHER_MD5}">Some Other Book</a>
+  <a href="get.php?md5={MD5}&key=ABC">GET</a>
+  <a href="/ads.php?md5={MD5}">Mirror</a>
+  <a href="/file.php?md5={MD5}">Details</a>
+  <h3>Other editions</h3>
+  <a href="/ads.php?md5={OTHER_MD5}">Some Other Book</a>
 </body></html>"""
 
 
@@ -54,11 +50,7 @@ def client(monkeypatch):
     monkeypatch.setattr(bs_main, "_process_download", noop)
     monkeypatch.setattr(bs_main, "_notify_slack", noop)
 
-    async def no_detail(md5):
-        return None
-
-    monkeypatch.setattr(bs_main, "_detail_best_effort", no_detail)
-    monkeypatch.setattr(bs_main, "annas_scraper", AnnasArchiveScraper())
+    monkeypatch.setattr(bs_main, "libgen_scraper", object())
     monkeypatch.setattr(bs_main, "_download_jobs", {})
     return TestClient(bs_main.app)
 
@@ -71,7 +63,7 @@ def test_a_page_with_no_url_anywhere_still_identifies_the_book(client):
     """This is the exact live request that 400d: page body, empty headers."""
     r = client.post(
         "/api/download-url",
-        content=AA_PAGE.encode(),
+        content=LIBGEN_PAGE.encode(),
         headers=hdrs(**{
             "Content-Type": "text/html",
             "X-Book-Url": "",
@@ -81,8 +73,6 @@ def test_a_page_with_no_url_anywhere_still_identifies_the_book(client):
 
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["title"] == "Obviously Awesome"
-    assert body["author"] == "April Dunford"
     assert bs_main._download_jobs[body["job_id"]]["md5"] == MD5
 
 
@@ -90,7 +80,7 @@ def test_a_related_book_link_does_not_win(client):
     """The page's own md5 repeats; a recommendation appears once."""
     r = client.post(
         "/api/download-url",
-        content=AA_PAGE.encode(),
+        content=LIBGEN_PAGE.encode(),
         headers=hdrs(**{"Content-Type": "text/html"}),
     )
 
@@ -102,10 +92,10 @@ def test_a_url_header_still_wins_over_the_page(client):
     """When the shortcut does supply the URL, it is the caller's stated intent."""
     r = client.post(
         "/api/download-url",
-        content=AA_PAGE.encode(),
+        content=LIBGEN_PAGE.encode(),
         headers=hdrs(**{
             "Content-Type": "text/html",
-            "X-Book-Url": f"https://annas-archive.pk/md5/{OTHER_MD5}",
+            "X-Book-Url": f"https://libgen.li/ads.php?md5={OTHER_MD5}",
         }),
     )
 

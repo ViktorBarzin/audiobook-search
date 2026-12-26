@@ -23,18 +23,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 import backend.main as bs_main
-from backend.annas import AnnasArchiveScraper
 
 MD5 = "5b6e6e722084ab2d8fdef68a30fe132b"
-AA_URL = f"https://annas-archive.gl/md5/{MD5}"
-
-AA_PAGE = f"""<html><head>
-  <title>Obviously Awesome - Anna's Archive</title>
-</head><body>
-  <div class="text-3xl">Obviously Awesome</div>
-  <div class="italic">April Dunford</div>
-  <a href="https://libgen.li/ads.php?md5={MD5}">Libgen.li</a>
-</body></html>"""
 
 
 @pytest.fixture
@@ -47,11 +37,7 @@ def client(monkeypatch):
     monkeypatch.setattr(bs_main, "_process_download", noop)
     monkeypatch.setattr(bs_main, "_notify_slack", noop)
 
-    async def no_detail(md5):
-        return None
-
-    monkeypatch.setattr(bs_main, "_detail_best_effort", no_detail)
-    monkeypatch.setattr(bs_main, "annas_scraper", AnnasArchiveScraper())
+    monkeypatch.setattr(bs_main, "libgen_scraper", object())
     monkeypatch.setattr(bs_main, "_download_jobs", {})
     return TestClient(bs_main.app)
 
@@ -64,28 +50,14 @@ def test_url_and_title_arrive_as_percent_encoded_headers(client):
     r = client.post(
         "/api/download-url",
         headers=hdrs(**{
-            "X-Book-Url": "https%3A%2F%2Fannas-archive.gl%2Fmd5%2F" + MD5,
-            "X-Book-Title": "Obviously%20Awesome%20-%20Anna%27s%20Archive",
+            "X-Book-Url": "https%3A%2F%2Flibgen.li%2Fads.php%3Fmd5%3D" + MD5,
+            "X-Book-Title": "Obviously%20Awesome%20-%20Library%20Genesis",
         }),
     )
 
     assert r.status_code == 200, r.text
-    assert r.json()["title"] == "Obviously Awesome", "decoded and AA suffix stripped"
-
-
-def test_the_page_body_still_supplies_the_author(client):
-    r = client.post(
-        "/api/download-url",
-        content=AA_PAGE.encode(),
-        headers=hdrs(**{
-            "Content-Type": "text/plain",
-            "X-Book-Url": AA_URL,
-            "X-Book-Title": "Obviously%20Awesome",
-        }),
-    )
-
-    assert r.status_code == 200, r.text
-    assert r.json()["author"] == "April Dunford"
+    assert r.json()["title"] == "Obviously Awesome", "decoded and the site's name stripped"
+    assert bs_main._download_jobs[r.json()["job_id"]]["md5"] == MD5
 
 
 def test_a_kindle_address_header_is_honoured(client):

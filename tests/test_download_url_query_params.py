@@ -33,11 +33,7 @@ def client(monkeypatch):
     monkeypatch.setattr(bs_main, "_process_download", noop)
     monkeypatch.setattr(bs_main, "_notify_slack", noop)
 
-    async def no_detail(md5):
-        return None
-
-    monkeypatch.setattr(bs_main, "_detail_best_effort", no_detail)
-    monkeypatch.setattr(bs_main, "annas_scraper", object())
+    monkeypatch.setattr(bs_main, "libgen_scraper", object())
     # The job store is module state and the endpoint dedupes on md5, so a job
     # left by an earlier test would be returned instead of a new one.
     monkeypatch.setattr(bs_main, "_download_jobs", {})
@@ -50,14 +46,22 @@ HDRS = {"X-Api-Key": "test-key"}
 
 def test_url_and_title_from_the_query_string(client):
     r = client.post(
-        f"/api/download-url?url=https://annas-archive.gl/md5/{MD5}"
-        "&title=Obviously%20Awesome%20-%20Anna%27s%20Archive",
+        f"/api/download-url?url=https://libgen.li/ads.php?md5={MD5}"
+        "&title=Obviously%20Awesome%20-%20Library%20Genesis",
         headers=HDRS,
     )
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["status"] == "ok"
-    assert body["title"] == "Obviously Awesome", "the AA suffix is stripped"
+    assert body["title"] == "Obviously Awesome", "the site's name is stripped"
+
+
+def test_an_old_annas_archive_link_is_an_md5_to_fetch_from_libgen(client):
+    """Links shared before Anna's Archive closed still name the file's md5,
+    which is the same hash libgen serves by."""
+    r = client.post(f"/api/download-url?url=https://annas-archive.gl/md5/{MD5}", headers=HDRS)
+    assert r.status_code == 200, r.text
+    assert bs_main._download_jobs[r.json()["job_id"]]["md5"] == MD5
 
 
 def test_a_bare_md5_in_the_query_string_works(client):

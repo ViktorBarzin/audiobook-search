@@ -11,7 +11,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 import backend.main as bs_main
-from backend.annas import AnnasArchiveScraper
 
 ANCA = "ancaelena98_4RMJsy@kindle.com"
 MD5 = "5b6e6e722084ab2d8fdef68a30fe132b"
@@ -28,9 +27,8 @@ def client(monkeypatch):
     monkeypatch.setattr(bs_main, "_process_download", _noop)
     monkeypatch.setattr(bs_main, "_notify_slack", _noop)
     monkeypatch.setattr(bs_main, "_post_slack", _noop)
-    monkeypatch.setattr(bs_main, "_detail_best_effort", _noop)
     monkeypatch.setattr(bs_main, "_ttl_cleanup_job", _noop)
-    monkeypatch.setattr(bs_main, "annas_scraper", AnnasArchiveScraper())
+    monkeypatch.setattr(bs_main, "libgen_scraper", object())
     monkeypatch.setattr(bs_main, "_download_jobs", {})
     return TestClient(bs_main.app)
 

@@ -25,7 +25,7 @@ from datetime import datetime
 # though it reads poorly on an e-reader.
 FORMAT_PREFERENCE = ("epub", "azw3", "mobi", "fb2", "pdf")
 
-# Matches the existing MIN_EBOOK_SIZE_BYTES floor in main.py. Anna's Archive has
+# Matches the existing MIN_EBOOK_SIZE_BYTES floor in main.py. A mirror has
 # served 154-byte rate-limit stubs with HTTP 200; one was imported as a real book.
 MIN_SIZE_BYTES = 5_000
 

@@ -39,7 +39,7 @@ async def test_an_unresolved_id_is_looked_up_in_the_library(monkeypatch):
 
     job = {}
     ok = await bs_main._try_direct_download(
-        "j1", job, "a" * 32, "Obviously Awesome", "April Dunford", None,
+        job, "a" * 32, "Obviously Awesome", "April Dunford",
     )
 
     assert ok is True

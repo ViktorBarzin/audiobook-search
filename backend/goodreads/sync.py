@@ -174,11 +174,9 @@ class GoodreadsSync:
                  delay_s: float = 0.0, max_per_cycle: int = MAX_PER_CYCLE,
                  fallback_source=None):
         self.source = source
-        # Consulted only for books the primary could not confidently match.
-        # Anna's Archive lives here: its session is human-maintained and lapses
-        # about twenty minutes after someone passes its captcha, and it shares a
-        # browser with other work — so it is asked rarely, and exactly where it
-        # earns its keep.
+        # Consulted only for books the primary could not confidently match, so
+        # a slow source behind a challenge solver is asked rarely, and exactly
+        # where it earns its keep.
         self.fallback_source = fallback_source
         self.ingest = ingest
         self.store = store

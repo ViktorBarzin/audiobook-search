@@ -111,7 +111,7 @@ async def settle_children():
 def child_runs(monkeypatch, outcome="failed", code="no_route"):
     """Replace the download with one that ends the way the test needs."""
 
-    async def run(job_id, md5, title, author, detail):
+    async def run(job_id, md5, title, author):
         job = bs_main._download_jobs[job_id]
         if outcome == "done":
             job.update(status="done", book_id=520, book_id_confirmed=True, format="epub")
@@ -366,11 +366,9 @@ def rescue_headers(token=None):
 
 @pytest.fixture
 def api(agent, monkeypatch):
-    from backend.annas import AnnasArchiveScraper
-
+    
     monkeypatch.setattr(bs_main, "_notify_slack", _noop)
-    monkeypatch.setattr(bs_main, "_detail_best_effort", _noop)
-    monkeypatch.setattr(bs_main, "annas_scraper", AnnasArchiveScraper())
+    monkeypatch.setattr(bs_main, "libgen_scraper", object())
     return TestClient(bs_main.app)
 
 
@@ -606,8 +604,6 @@ async def test_a_pod_stopping_mid_retry_leaves_the_rescue_to_the_next_pod(
         await asyncio.sleep(3600)
 
     monkeypatch.setattr(bs_main, "_try_direct_download", forever)
-    monkeypatch.setattr(bs_main, "_sweep_ingest_orphans", lambda: [])
-    monkeypatch.setattr(bs_main, "_cleanup_unconsumed_ingest_files", lambda *a: [])
     monkeypatch.setattr(bs_main, "CWA_INGEST_PATH", str(tmp_path))
     await fail()
     clock[0] += 15 * 60

@@ -101,7 +101,7 @@ def a_job(monkeypatch, kindle_email=ANCA, md5=MD5_PDF):
 
 
 async def run(md5=MD5_PDF):
-    await bs_main._process_download("j", md5, "Remember Me?", "Sophie Kinsella", None)
+    await bs_main._process_download("j", md5, "Remember Me?", "Sophie Kinsella")
 
 
 # --- Calibre down ---------------------------------------------------------------
@@ -165,16 +165,8 @@ async def test_calibre_down_ends_the_job_without_more_downloads(world, monkeypat
     async def unreachable(data, filename):
         raise bs_main.CalibreUnreachable("login page answered 502")
 
-    class Stacks:
-        called = False
-
-        async def download_via_stacks(self, md5):
-            Stacks.called = True
-            return {"success": False}
-
     monkeypatch.setattr(bs_main, "libgen_scraper", libgen)
     monkeypatch.setattr(bs_main, "_upload_to_calibre", unreachable)
-    monkeypatch.setattr(bs_main, "annas_scraper", Stacks())
     job = a_job(monkeypatch, kindle_email=None)
 
     await run()
@@ -183,7 +175,6 @@ async def test_calibre_down_ends_the_job_without_more_downloads(world, monkeypat
     assert job["code"] == "calibre_down"
     assert "Calibre" in job["final_text"]
     assert len(libgen.downloads) == 1, "another file cannot help while Calibre is down"
-    assert not Stacks.called
 
 
 # --- the next file when one is refused -------------------------------------------

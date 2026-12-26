@@ -85,9 +85,7 @@ class LibGenScraper:
     # ------------------------------------------------------------------ #
     # Direct download (ads.php -> get.php)                                #
     # ------------------------------------------------------------------ #
-    # Anna's Archive is no longer usable as a *fetch* route: /slow_download/
-    # serves a challenge FlareSolverr times out on, and /fast_download/ is paid.
-    # libgen.li still serves the file free, but only via a two-step flow — the
+    # libgen.li serves the file free, but only via a two-step flow — the
     # ads.php landing page carries a single-use keyed get.php link that must be
     # fetched with ads.php as the Referer. A plain GET of ads.php yields HTML.
 
@@ -509,8 +507,8 @@ class LibGenScraper:
         if cover and not cover.startswith("http"):
             cover = f"{mirror}/covers/{cover}"
 
-        # Download URL — use Anna's Archive for reliable downloads
-        download_url = f"https://library.lol/main/{md5}"
+        # What the web page posts back to /download, which reads the md5 off it.
+        download_url = f"{mirror}/ads.php?md5={md5}"
 
         return AudiobookDetail(
             id=f"libgen:{md5}",

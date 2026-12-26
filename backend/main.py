@@ -25,7 +25,6 @@ from urllib.parse import unquote
 
 from backend.scraper import AudioBookBayScraper
 from backend.mam import MAMScraper
-from backend.annas import AnnasArchiveScraper
 from backend.libgen import LibGenScraper
 from backend.openlib import OpenLibraryScraper
 from backend.goodreads.matcher import (
@@ -71,10 +70,9 @@ CWA_INGEST_PATH = os.getenv("CWA_INGEST_PATH", "/cwa-book-ingest")
 CWA_LIBRARY_PATH = os.getenv("CWA_LIBRARY_PATH", "/calibre-library")
 CWA_UID = int(os.getenv("CWA_UID", "1000"))
 CWA_GID = int(os.getenv("CWA_GID", "1000"))
-# Ingest hygiene. Stacks tags integrity-failed downloads with a `.MISMATCH`
-# infix and (as of 2026-05) leaves them on disk; AA's per-IP rate-limit reply
-# is a ~150-byte HTML page. Both must be filtered out so they never get
-# uploaded to Calibre or emailed to a Kindle as a new job's payload.
+# Ingest hygiene. A mirror's rate-limit or error reply can arrive as a
+# ~150-byte HTML page with a 200; it must never be uploaded to Calibre or
+# emailed to a Kindle as a book.
 MIN_EBOOK_SIZE_BYTES = int(os.getenv("MIN_EBOOK_SIZE_BYTES", "5000"))
 API_KEY = os.getenv("API_KEY", "")
 
@@ -99,8 +97,8 @@ def _parse_recipients(raw: str) -> dict[str, str]:
 
 
 KINDLE_RECIPIENTS = _parse_recipients(os.getenv("KINDLE_RECIPIENTS", ""))
-# A rendered Anna's Archive page is tens of KB. This is generous enough for
-# their markup and small enough that a stray upload cannot make us parse
+# A rendered book page is tens to hundreds of KB. This is generous enough for
+# any site's markup and small enough that a stray upload cannot make us parse
 # megabytes; over it, the page is ignored and the shared title is used instead.
 MAX_PAGE_BYTES = int(os.getenv("MAX_PAGE_BYTES", str(4 * 1024 * 1024)))
 
@@ -127,12 +125,6 @@ GOODREADS_SHELF_ID = int(os.getenv("GOODREADS_SHELF_ID", "0") or 0)
 # the device already, and a second copy there is a nuisance to clear up.
 GOODREADS_KINDLE_EMAIL = os.getenv("GOODREADS_KINDLE_EMAIL", "").strip()
 
-# How long to spend asking Anna's Archive for a book's title before giving up.
-# AA is blocked from here, so that lookup burns a FlareSolverr timeout and
-# returns nothing; the download only needs the md5, and Calibre reads the real
-# metadata out of the file itself.
-ANNAS_DETAIL_TIMEOUT = float(os.getenv("ANNAS_DETAIL_TIMEOUT", "8"))
-
 # SMTP config for Send-to-Kindle
 SMTP_HOST = os.getenv("SMTP_HOST", "mail.viktorbarzin.me")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
@@ -140,9 +132,9 @@ SMTP_USER = os.getenv("SMTP_USER", "")
 SMTP_PASS = os.getenv("SMTP_PASS", "")
 SMTP_FROM = os.getenv("SMTP_FROM", "Calibre-Web <calibre-web@viktorbarzin.me>")
 # Small files that have to outlive a restart: the journal of running jobs and
-# the Kindle send guard. /stacks-config is an NFS volume this pod already
-# mounts read-write; book-search restarted on every deploy, 11 times over
-# 2026-09-07 and 2026-09-24.
+# the Kindle send guard. /stacks-config is an NFS volume this pod mounts
+# read-write, named for a download manager that has since gone. book-search
+# restarted on every deploy, 11 times over 2026-09-07 and 2026-09-24.
 STATE_DIR = os.getenv("BOOK_SEARCH_STATE_DIR", "/stacks-config/book-search")
 # One wait call holds this long before answering with progress. iOS gives up on
 # "Get Contents of URL" at about 25 s and Traefik at 30 s.
@@ -317,8 +309,8 @@ def _format_empty_share(page_bytes: int) -> str:
     """The warning for a share whose page had no book on it."""
     size = f"{page_bytes / 1024:.1f} KB" if page_bytes else "empty"
     return (
-        f"\u26a0\ufe0f A share arrived with no book in it (the page was {size}; a book page "
-        "is usually over 200 KB). Let the Anna's Archive page finish loading, "
+        f"\u26a0\ufe0f A share arrived with no book in it (the page was {size}). "
+        "Let the libgen page finish loading, "
         "then share it again."
     )
 
@@ -372,7 +364,7 @@ def _prepare_audiobook_save_path(save_path: str) -> None:
 
 
 async def _periodic_fix_ingest_permissions():
-    """Fix permissions on files in CWA ingest dir (Stacks writes as root:1000 mode 644)."""
+    """Fix permissions on files in CWA ingest dir so CWA can manage them."""
     while True:
         try:
             if os.path.isdir(CWA_INGEST_PATH):
@@ -596,74 +588,6 @@ async def _periodic_journal():
         await asyncio.sleep(JOURNAL_HEARTBEAT_SECONDS)
 
 
-def _build_search_terms(title: str) -> list[str]:
-    """Build a list of progressively simpler search terms from a title."""
-    base = title.split("—")[0].split("-")[0].strip()[:50]
-    terms = []
-    if base and base.replace("\u2019", "'") not in ("Unknown", "Anna's Archive", "Anna\u2019s Archive"):
-        terms.append(base)
-        # Try last significant word (often the actual book name)
-        words = [w for w in _re.split(r'\s+', base) if len(w) > 3 and w.upper() != w[:1].upper() + w[1:].lower() or len(w) > 4]
-        if words and words[-1].lower() != base.lower():
-            terms.append(words[-1])
-    return terms
-
-
-async def _opds_search(client: httpx.AsyncClient, term: str) -> int | None:
-    """Single OPDS search attempt. Returns Calibre book ID or None."""
-    import xml.etree.ElementTree as ET
-    try:
-        r = await client.get(f"{CALIBRE_WEB_URL}/opds/search/{term}")
-        if r.status_code == 200:
-            ns = {'atom': 'http://www.w3.org/2005/Atom'}
-            entries = ET.fromstring(r.text).findall('.//atom:entry', ns)
-            if entries:
-                # Extract book_id from OPDS download link: /opds/download/<id>/epub/
-                for link in entries[0].findall('atom:link', ns):
-                    href = link.get('href', '')
-                    m = _re.search(r'/opds/download/(\d+)/', href)
-                    if m:
-                        return int(m.group(1))
-                return -1  # found but couldn't extract ID
-    except Exception:
-        pass
-    return None
-
-
-async def _wait_for_calibre(title: str, timeout: int = 120) -> int | None:
-    """Poll Calibre-Web OPDS until the book appears or timeout.
-
-    Returns Calibre book ID on success, None on timeout.
-    Tries progressively simpler search terms to handle mismatched titles.
-    """
-    search_terms = _build_search_terms(title)
-    if not search_terms:
-        drained = await _wait_for_ingest_drain(timeout)
-        return -1 if drained else None
-
-    async with httpx.AsyncClient(timeout=5, follow_redirects=True) as client:
-        elapsed = 0
-        # Try primary term for first 2/3 of timeout
-        primary_budget = min(timeout * 2 // 3, timeout - 6) if len(search_terms) > 1 else timeout
-        while elapsed < primary_budget:
-            book_id = await _opds_search(client, search_terms[0])
-            if book_id is not None:
-                return book_id
-            await asyncio.sleep(3)
-            elapsed += 3
-
-        # Try fallback terms for remaining time
-        for term in search_terms[1:]:
-            logger.info(f"OPDS: primary term failed, trying fallback '{term}'")
-            while elapsed < timeout:
-                book_id = await _opds_search(client, term)
-                if book_id is not None:
-                    return book_id
-                await asyncio.sleep(3)
-                elapsed += 3
-    return None
-
-
 class CalibreUnreachable(Exception):
     """Calibre-Web could not take any upload: down, erroring, or refusing our login.
 
@@ -760,10 +684,10 @@ def _cwa_uploads_pending() -> list[str]:
 
 def _invalid_ingest_reason(filename: str, full_path: str) -> str | None:
     """Return a human-readable reason if `filename` looks like a poisoned ingest
-    file (Stacks integrity-mismatch leftover, AA rate-limit stub, etc), or None
+    file (an integrity-mismatch leftover, a rate-limit stub, etc), or None
     if it looks like a real ebook. Filename check is case-insensitive."""
     if ".mismatch" in filename.lower():
-        return "MISMATCH suffix (Stacks integrity check failed)"
+        return "MISMATCH suffix (integrity check failed)"
     try:
         size = os.path.getsize(full_path)
     except OSError as e:
@@ -771,93 +695,6 @@ def _invalid_ingest_reason(filename: str, full_path: str) -> str | None:
     if size < MIN_EBOOK_SIZE_BYTES:
         return f"size {size}B below minimum {MIN_EBOOK_SIZE_BYTES}B"
     return None
-
-
-def _ingest_ebook_files(exclude: set[str] | None = None) -> list[str]:
-    """List valid ebook files in the ingest directory.
-
-    Skips: non-ebook extensions, files in `exclude` (callers snapshot this set
-    before queueing so orphans from prior jobs are ignored), files rejected by
-    `_invalid_ingest_reason` (MISMATCH, too small), and Calibre-Web's own
-    uploads, which are never a download and which callers would re-upload and
-    delete while Calibre is importing them.
-    """
-    exclude = exclude or set()
-    try:
-        names = os.listdir(CWA_INGEST_PATH)
-    except OSError:
-        return []
-    out = []
-    for f in names:
-        if f in exclude or _is_cwa_upload(f):
-            continue
-        full = os.path.join(CWA_INGEST_PATH, f)
-        if not os.path.isfile(full):
-            continue
-        if not any(f.lower().endswith(e) for e in EBOOK_EXTENSIONS):
-            continue
-        if _invalid_ingest_reason(f, full):
-            continue
-        out.append(f)
-    return out
-
-
-def _cleanup_unconsumed_ingest_files(job_id: str, pre_existing: set[str]) -> list[str]:
-    """At end-of-job, sweep any ebook files that arrived in the ingest dir during
-    the job but weren't consumed (uploaded + os.removed) by it. Avoids leaking
-    partial downloads or extra files (e.g. when Stacks delivers a duplicate)
-    that would poison subsequent jobs. Files present *before* the job started
-    (`pre_existing`) are left alone — they belong to a different job, and so
-    are Calibre-Web's own uploads, which Calibre may still be importing."""
-    try:
-        cur = set(os.listdir(CWA_INGEST_PATH))
-    except OSError:
-        return []
-    removed = []
-    for f in cur - pre_existing:
-        full = os.path.join(CWA_INGEST_PATH, f)
-        if not os.path.isfile(full):
-            continue
-        if not any(f.lower().endswith(e) for e in EBOOK_EXTENSIONS):
-            continue
-        if _is_cwa_upload(f):
-            logger.info(f"[{job_id}] Leaving {f} to Calibre, which is still importing it")
-            continue
-        try:
-            os.remove(full)
-            removed.append(f)
-            logger.warning(f"[{job_id}] Cleaned up unconsumed ingest file: {f}")
-        except OSError as e:
-            logger.warning(f"[{job_id}] Failed to clean unconsumed file {f}: {e}")
-    return removed
-
-
-def _sweep_ingest_orphans() -> list[str]:
-    """Delete invalid ebook files (MISMATCH leftovers, tiny stubs) from the ingest
-    directory. Returns the list of filenames removed. Callers should invoke this
-    at the start of each download job so a leaked file from a prior failure
-    cannot be picked up as the current job's payload."""
-    try:
-        names = os.listdir(CWA_INGEST_PATH)
-    except OSError:
-        return []
-    removed = []
-    for f in names:
-        full = os.path.join(CWA_INGEST_PATH, f)
-        if not os.path.isfile(full):
-            continue
-        if not any(f.lower().endswith(e) for e in EBOOK_EXTENSIONS):
-            continue
-        reason = _invalid_ingest_reason(f, full)
-        if not reason:
-            continue
-        try:
-            os.remove(full)
-            removed.append(f)
-            logger.warning(f"Swept orphan ingest file {f}: {reason}")
-        except OSError as e:
-            logger.warning(f"Failed to sweep orphan {f}: {e}")
-    return removed
 
 
 def _fix_ingest_permissions():
@@ -872,70 +709,6 @@ def _fix_ingest_permissions():
                         logger.info(f"Fixed permissions on {entry.name}")
     except Exception as e:
         logger.warning(f"Permission fix error: {e}")
-
-
-async def _wait_for_file_in_ingest(
-    timeout: int = 90,
-    exclude: set[str] | None = None,
-    poll_interval: float = 3,
-) -> str | None:
-    """Wait for a NEW ebook file to appear in the ingest directory.
-
-    Pass `exclude` (set of filenames present *before* queueing) so files from
-    prior jobs aren't returned. `poll_interval` is overridable for tests.
-    """
-    iters = max(1, int(timeout / poll_interval))
-    for _ in range(iters):
-        files = _ingest_ebook_files(exclude=exclude)
-        if files:
-            return files[0]
-        await asyncio.sleep(poll_interval)
-    return None
-
-
-async def _wait_for_file_in_ingest_or_stacks_fail(
-    md5: str,
-    timeout: int = 90,
-    exclude: set[str] | None = None,
-    poll_interval: float = 3,
-) -> tuple[str | None, bool]:
-    """Wait for a NEW ebook file to appear in the ingest directory OR Stacks
-    reports failure. Returns (filename, stacks_failed). `exclude` filters out
-    pre-existing files (orphans) so they aren't mistaken for the new download.
-    """
-    iters = max(1, int(timeout / poll_interval))
-    for _ in range(iters):
-        files = _ingest_ebook_files(exclude=exclude)
-        if files:
-            return files[0], False
-
-        try:
-            stacks_status = await annas_scraper.get_stacks_status()
-            if stacks_status.get("available"):
-                for item in stacks_status.get("recent_history", []):
-                    if item.get("md5") == md5 and item.get("status") == "failed":
-                        logger.warning(f"Stacks reported download failure for {md5}: {item.get('error', 'unknown')}")
-                        return None, True
-        except Exception as e:
-            logger.warning(f"Failed to check Stacks status during wait: {e}")
-
-        await asyncio.sleep(poll_interval)
-    return None, False
-
-
-async def _wait_for_ingest_drain(timeout: int = 120) -> bool:
-    """Wait until the ingest folder has no ebook files (CWA consumed them)."""
-    for _ in range(timeout // 3):
-        try:
-            files = [f for f in os.listdir(CWA_INGEST_PATH)
-                     if os.path.isfile(os.path.join(CWA_INGEST_PATH, f))
-                     and any(f.lower().endswith(e) for e in EBOOK_EXTENSIONS)]
-            if not files:
-                return True
-        except OSError:
-            pass
-        await asyncio.sleep(3)
-    return False
 
 
 def _verify_api_key(request: Request):
@@ -960,7 +733,6 @@ class DownloadRequest(BaseModel):
 # Global scraper instances
 scraper: AudioBookBayScraper | None = None
 mam_scraper: MAMScraper | None = None
-annas_scraper: AnnasArchiveScraper | None = None
 libgen_scraper: LibGenScraper | None = None
 openlib_scraper: OpenLibraryScraper | None = None
 
@@ -968,9 +740,8 @@ openlib_scraper: OpenLibraryScraper | None = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialize and cleanup scrapers."""
-    global scraper, mam_scraper, annas_scraper, libgen_scraper, openlib_scraper
+    global scraper, mam_scraper, libgen_scraper, openlib_scraper
     scraper = AudioBookBayScraper()
-    annas_scraper = AnnasArchiveScraper()
     libgen_scraper = LibGenScraper()
     openlib_scraper = OpenLibraryScraper()
     from backend.mam import current_mam_id
@@ -998,8 +769,6 @@ async def lifespan(app: FastAPI):
         await scraper.close()
     if mam_scraper:
         await mam_scraper.close()
-    if annas_scraper:
-        await annas_scraper.close()
     if libgen_scraper:
         await libgen_scraper.close()
     if openlib_scraper:
@@ -1035,21 +804,6 @@ async def health_deep():
     except Exception as e:
         checks["cwa_ingest"] = f"error: {e}"
 
-    # Check Stacks health (API reachable + DB not corrupted)
-    if annas_scraper:
-        try:
-            status = await annas_scraper.get_stacks_status()
-            if status.get("available"):
-                error = status.get("error")
-                if error and "malformed" in str(error):
-                    checks["stacks"] = "error: database corrupted"
-                else:
-                    checks["stacks"] = "ok"
-            else:
-                checks["stacks"] = "unavailable"
-        except Exception as e:
-            checks["stacks"] = f"error: {e}"
-
     all_ok = all(v == "ok" for v in checks.values())
     status_code = 200 if all_ok else 503
     from fastapi.responses import JSONResponse
@@ -1066,29 +820,24 @@ CALIBRE_ID_INTERVAL = 10
 # 2026-09-24; CWA's own ingest timeout is 15 minutes.
 CALIBRE_IMPORT_MAX_WAIT = int(os.getenv("CALIBRE_IMPORT_MAX_WAIT", "1200"))
 
-# Anna's Archive builds every page title as "<page title> - <site title>"
-# (allthethings/templates/layouts/index.html), so a title shared from the iOS
-# share sheet arrives as "Obviously Awesome - Anna's Archive". The magnifier
-# glyph appears in some of their headings. Stripping this here costs one regex
-# and saves building text-manipulation actions inside Shortcuts.
-_AA_TITLE_SUFFIX_RE = _re.compile(
-    r"\s*[-–—|]?\s*(?:\U0001F50D\s*)?[-–—|]?\s*Anna[’']?s?\s+Archive\s*$",
+# A shared page title can carry the site's name: libgen.li titles its pages
+# "Library Genesis", and some pages add it after the book's title. Stripping it
+# here costs one regex and saves building text actions inside Shortcuts.
+_SITE_TITLE_SUFFIX_RE = _re.compile(
+    r"(?:^|\s*[-–—|:]\s*)(?:Library\s+Genesis|LibGen(?:\.li)?)\s*$",
     _re.IGNORECASE,
 )
-_TRAILING_GLYPH_RE = _re.compile(r"\s*\U0001F50D\s*$")
 
 
 def _clean_shared_title(shared: str | None) -> str:
     """Turn a shared page title into something searchable.
 
-    Returns "" when nothing but the site name was shared, which happens if the
-    share came from Anna's Archive's homepage rather than a book page.
+    Returns "" when nothing but the site name was shared, which is what a
+    libgen.li file page offers the share sheet.
     """
     if not shared:
         return ""
-    cleaned = _AA_TITLE_SUFFIX_RE.sub("", shared.strip())
-    cleaned = _TRAILING_GLYPH_RE.sub("", cleaned)
-    return cleaned.strip()
+    return _SITE_TITLE_SUFFIX_RE.sub("", shared.strip()).strip()
 
 
 def _searchable_title(title: str | None) -> bool:
@@ -1119,7 +868,7 @@ def _ebook_meta(data: bytes, filename: str) -> tuple[str, str] | None:
     """The title and author an EPUB names for itself, or None.
 
     Calibre files an EPUB under its own OPF title, which can differ from the
-    Anna's Archive page title the job carries ("The Hobbit" against "The
+    shared title the job carries ("The Hobbit" against "The
     Hobbit, or There and Back Again"). Knowing both lets the library lookup
     find the book either way.
     """
@@ -1189,7 +938,7 @@ async def _resolve_calibre_id(title: str, author: str, also=(), newer_than: int 
     """Ask the library database for a freshly imported book's id.
 
     _upload_to_calibre gets the id from an OPDS poll that stops at the first
-    non-None answer, and _opds_search answers -1 when it finds an entry with no
+    non-None answer, and that search answered -1 when it found an entry with no
     downloadable format yet — which is what CWA looks like mid-import. So a book
     that imports a moment later resolves to -1, and every consumer of that id
     quietly does nothing: on 2026-09-04 Obviously Awesome was in the library as
@@ -1237,25 +986,23 @@ async def _resolve_calibre_id(title: str, author: str, also=(), newer_than: int 
 def _no_route_message(md5: str, title: str, upstream: str | None = None) -> str:
     """Say which routes were tried and what would open one.
 
-    The old text was whatever Stacks last said — "No mirrors found" — which
-    reads like the book does not exist. On 2026-09-04 it meant libgen had no
-    file for that md5 and Anna's Archive was 403, while the book was on libgen
-    under other hashes. Naming the missing input is what makes the difference
+    "No mirrors found" reads like the book does not exist. On 2026-09-04 it
+    meant libgen had no file for that md5, while the book was on libgen under
+    other hashes. Naming the missing input is what makes the difference
     actionable from a phone.
     """
     if not title or is_placeholder(title) or title == "Unknown":
         return (
             f"No download route for {md5}: libgen has no file for this hash and "
-            "Anna's Archive is unreachable, so the title is unknown and cannot "
-            "be searched for. Re-share with the book's title to search libgen "
-            "by name."
+            "the title is unknown, so it cannot be searched for. Re-share with "
+            "the book's title to search libgen by name."
         )
     # Upstream text can quote mirror filenames, and this reason reaches Slack,
     # the phone and the rescue agent.
     detail = f" (upstream: {_untrusted(upstream, 160)})" if upstream else ""
     return (
         f"No download route for {title!r}: libgen has no file for md5 {md5} and "
-        f"no confident title match, and Anna's Archive is unreachable{detail}."
+        f"no confident title match{detail}."
     )
 
 
@@ -1279,9 +1026,9 @@ _AUTHOR_QUALIFIER_RE = _re.compile(r"\s*[,;]?\s*\([^)]*\)\s*$")
 
 
 def _clean_shared_author(author: str | None) -> str:
-    """Drop the occupation qualifier Anna's Archive appends to an author.
+    """Drop the occupation qualifier some catalogues append to an author.
 
-    Its metadata carries them: "Rob Fitzpatrick, (Entrepreneur)", and the
+    Library metadata carries them: "Rob Fitzpatrick, (Entrepreneur)", and the
     library already holds "Valerie Howard (Writer on Juvenile literature)" from
     the same source. The surname matcher reads the last token, so a qualifier
     becomes the surname and no candidate can ever match.
@@ -1332,9 +1079,9 @@ async def _libgen_find_file(
 ) -> tuple[bytes | None, str | None, str | None]:
     """Find the same book on libgen under a different hash: (data, filename, md5).
 
-    An md5 shared from Anna's Archive names one FILE. libgen mirrors most books
-    many times over, but not always that exact file: Obviously Awesome (April
-    Dunford) arrived on 2026-09-04 as an AA-only md5 that libgen's ads.php and
+    A shared md5 names one FILE. libgen mirrors most books many times over, but
+    not always that exact file: Obviously Awesome (April Dunford) arrived on
+    2026-09-04 as an md5 that libgen's ads.php and
     md5 search both had nothing for, while the book itself sat there under a
     dozen other hashes.
 
@@ -1505,7 +1252,7 @@ async def _reflowable_instead(
 def _pick_on_title_alone(title: str, candidates: list, language: str = "english") -> object | None:
     """Choose a file from a title with no author to corroborate it.
 
-    Anna's Archive page titles carry no author, so a book shared from a phone
+    A shared page title carries no author, so a book shared from a phone
     arrives as a title and nothing else. Two rules keep that from picking the
     wrong book, which is a real failure here: a fuzzy search once shelved a
     CISSP study guide as Neuromancer because both list a Gibson.
@@ -1539,108 +1286,30 @@ def _pick_on_title_alone(title: str, candidates: list, language: str = "english"
     return sorted(matching, key=lambda c: _rank(c, language))[0]
 
 
-async def _try_direct_download(job_id: str, job: dict, md5: str, title: str, author: str, detail, mirror_urls: list[str] = None) -> bool:
-    """Attempt direct download from libgen mirrors or provided mirror URLs.
-    Returns True if uploaded to Calibre."""
-    # An md5 on its own is enough: libgen's keyed ads.php -> get.php serves files
-    # by hash, including ones its own search does not index. This matters because
-    # Anna's Archive detail pages are unreachable from here, so a book shared
-    # from AA arrives as a bare md5 — which used to end the job right here with
-    # "All download methods failed" while that same md5 downloaded fine.
-    # The hash route runs FIRST whatever else we were handed. It used to be
-    # gated on having no detail, which was fine while Anna's Archive detail
-    # pages were unreachable and a detail therefore never existed. Now the
-    # phone can post the rendered page, so a detail is common — and its mirrors
-    # are /slow_download/ links we cannot use. Leading with them would step
-    # around the one route that actually delivers.
-    if not mirror_urls:
-        if not libgen_scraper:
-            return False
-        try:
-            file_data, filename = await libgen_scraper.download_file(md5)
-        except Exception as e:
-            logger.warning(f"LibGen md5 download failed for {md5}: {e}")
-            file_data, filename = None, None
-        used_md5 = md5
-        if not file_data:
-            # libgen has no file for this exact hash. The book may still be
-            # there under another one, if the caller told us what it is.
-            job["stage_detail"] = "Not on libgen by hash, searching by title..."
-            file_data, filename, used_md5 = await _libgen_find_file(title, author, skip={md5})
-        if not file_data or len(file_data) < MIN_EBOOK_SIZE_BYTES:
-            # Fall through to the detail's own mirrors rather than giving up.
-            file_data = None
+async def _try_direct_download(job: dict, md5: str, title: str, author: str) -> bool:
+    """Fetch the shared file from libgen by its md5, or the same book by title.
 
-        if file_data:
-            filename = filename or f"{author} - {title}.epub"
-            logger.info(f"Fetched {used_md5} from libgen: {filename}")
-            return await _upload_best_file(job, md5, used_md5, file_data, filename, title, author)
-
-    if not detail:
+    Returns True if uploaded to Calibre. libgen's keyed ads.php -> get.php
+    serves files by hash, including ones its own search does not index, so an
+    md5 on its own is enough. When libgen has no file for that exact hash, the
+    book may still be there under another one, if the caller said what it is.
+    """
+    if not libgen_scraper:
         return False
-
-    # Build list of URLs to try
-    urls_to_try = []
-
-    # Add explicitly provided mirror URLs first
-    if mirror_urls:
-        urls_to_try.extend(mirror_urls)
-
-    # Add detail.mirror_urls if available
-    if hasattr(detail, "mirror_urls") and detail.mirror_urls:
-        urls_to_try.extend([u for u in detail.mirror_urls if u not in urls_to_try])
-
-    # Add magnet_url as fallback
-    if detail.magnet_url and detail.magnet_url not in urls_to_try:
-        urls_to_try.append(detail.magnet_url)
-
-    # Filter to only direct-download-capable mirrors (or try all if none are direct)
-    direct_urls = [u for u in urls_to_try if any(h in u for h in ("libgen", "library.lol", "gen.lib"))]
-    if direct_urls:
-        urls_to_try = direct_urls
-
-    if not urls_to_try:
-        return False
-
-    # Try each URL in sequence
-    for idx, dl_url in enumerate(urls_to_try):
-        try:
-            job["stage_detail"] = f"Recovering via direct download ({idx+1}/{len(urls_to_try)})..."
-            logger.info(f"[{job_id}] Trying direct download from {dl_url}")
-            file_data, filename = await annas_scraper.download_file(dl_url)
-            if not file_data:
-                logger.warning(f"[{job_id}] Direct download failed from {dl_url}")
-                continue
-            if not filename:
-                ext = ".pdf" if file_data[:4] == b"%PDF" else ".epub"
-                filename = f"{author} - {title}{ext}"
-            job["status"] = "downloaded"
-            job["filename"] = filename
-            logger.info(f"[{job_id}] Direct download got {filename} from {dl_url}, uploading to CWA")
-            # Every mirror serves the same md5, so a file Calibre refuses from
-            # one would be refused from the next as well.
-            return await _upload_and_confirm(job, file_data, filename, title, author)
-        except Exception as e:
-            logger.warning(f"[{job_id}] Direct download attempt {idx+1}/{len(urls_to_try)} failed for {dl_url}: {e}")
-            continue
-
-    # All mirrors failed — try LibGen MD5 lookup as last resort
     try:
-        job["stage_detail"] = "Trying LibGen MD5 lookup..."
-        logger.info(f"[{job_id}] Trying LibGen MD5 lookup for {md5}")
-        file_data, filename = await annas_scraper.download_from_libgen_md5(md5)
-        if file_data:
-            if not filename:
-                ext = ".pdf" if file_data[:4] == b"%PDF" else ".epub"
-                filename = f"{author} - {title}{ext}"
-            job["status"] = "downloaded"
-            job["filename"] = filename
-            logger.info(f"[{job_id}] LibGen MD5 lookup got {filename}, uploading to CWA")
-            return await _upload_and_confirm(job, file_data, filename, title, author)
+        file_data, filename = await libgen_scraper.download_file(md5)
     except Exception as e:
-        logger.warning(f"[{job_id}] LibGen MD5 lookup failed for {md5}: {e}")
-
-    return False
+        logger.warning(f"LibGen md5 download failed for {md5}: {e}")
+        file_data, filename = None, None
+    used_md5 = md5
+    if not file_data:
+        job["stage_detail"] = "Not on libgen by hash, searching by title..."
+        file_data, filename, used_md5 = await _libgen_find_file(title, author, skip={md5})
+    if not file_data or len(file_data) < MIN_EBOOK_SIZE_BYTES:
+        return False
+    filename = filename or f"{author} - {title}.epub"
+    logger.info(f"Fetched {used_md5} from libgen: {filename}")
+    return await _upload_best_file(job, md5, used_md5, file_data, filename, title, author)
 
 
 def _is_pdf(data: bytes, filename: str = "") -> bool:
@@ -1966,36 +1635,14 @@ async def _email_book(book_id: int, title: str, kindle_email: str,
         return str(e)
 
 
-async def _process_download(job_id: str, md5: str, title: str, author: str, detail):
+async def _process_download(job_id: str, md5: str, title: str, author: str):
     """Background task that downloads a book and tracks progress through stages."""
     job = _download_jobs[job_id]
-    # Initialize before the try so the finally clause can always reference it.
-    pre_existing: set[str] = set()
     try:
-        book_id = None
-        # Sweep orphans (.MISMATCH leftovers, sub-5KB stubs from AA rate-limit
-        # error pages) before queueing — otherwise the wait below could pick
-        # one up and we'd email garbage to a Kindle. See _invalid_ingest_reason.
-        swept = _sweep_ingest_orphans()
-        if swept:
-            logger.warning(f"[{job_id}] Swept {len(swept)} orphan ingest file(s) before queueing: {swept}")
-        # Snapshot pre-existing valid files. Anything matching this set when the
-        # wait functions poll is a leftover from another in-flight job, not
-        # this download's payload — exclude it.
-        try:
-            pre_existing = set(os.listdir(CWA_INGEST_PATH))
-        except OSError:
-            pass
-        job["pre_existing"] = pre_existing
-        # Stage: downloading. Try the keyed libgen fetch FIRST — it is the route
-        # that actually works. Stacks pulls from Anna's Archive, which is blocked
-        # here, and it ACCEPTS an md5 before failing to deliver, so leading with
-        # it left jobs waiting on a path that could never finish while libgen had
-        # the file all along.
         job["status"] = "downloading"
         job["phase"] = "fetching"
         job["stage_detail"] = "Fetching from libgen..."
-        if await _try_direct_download(job_id, job, md5, title, author, detail):
+        if await _try_direct_download(job, md5, title, author):
             job["status"] = "done"
             job["message"] = ("Added to Calibre" if job.get("book_id")
                               else "Uploaded to Calibre, but it has not shown up in the library")
@@ -2010,187 +1657,14 @@ async def _process_download(job_id: str, md5: str, title: str, author: str, deta
             job["message"] = job["stage_detail"] = job["calibre_down"]
             return
         if job.get("upload_refused"):
-            # The files downloaded fine and Calibre turned them down. Stacks
-            # would only fetch the same file again, minutes later.
+            # The files downloaded fine and Calibre turned them down.
             job["status"] = "failed"
             job["code"] = "refused"
             job["message"] = job["stage_detail"] = job["upload_refused"]
             return
-
-        job["stage_detail"] = "Sending to Stacks..."
-        stacks_result = await annas_scraper.download_via_stacks(md5)
-        stacks_ok = stacks_result.get("success")
-
-        if not stacks_ok:
-            # Fallback: direct download for libgen mirrors
-            if not await _try_direct_download(job_id, job, md5, title, author, detail):
-                _fetch_failed(job, md5, title, upstream=stacks_result.get("error"))
-                return
-            # _try_direct_download already uploaded via HTTP and set book_id.
-            # Settle the job here: a caller polling for "done" (the iOS Shortcut)
-            # would otherwise watch it sit on "downloading" forever.
-            job["status"] = "done"
-            job["message"] = "Added to Calibre"
-            # The finally block sends. See the note on the path above.
-            return
-        else:
-            already_downloaded = "already downloaded" in stacks_result.get("message", "").lower()
-            logger.info(f"[{job_id}] Stacks accepted {md5} (already_downloaded={already_downloaded})")
-
-            if already_downloaded:
-                # Check if file is stuck in ingest dir — pick it up and upload via HTTP.
-                # Don't exclude pre_existing here: "already_downloaded" means this very
-                # md5 was completed previously, so the stuck file *is* the snapshot.
-                stuck_files = _ingest_ebook_files()
-                if stuck_files:
-                    logger.info(f"[{job_id}] File stuck in ingest dir, uploading via HTTP: {stuck_files}")
-                    file_path = os.path.join(CWA_INGEST_PATH, stuck_files[0])
-                    with open(file_path, "rb") as f:
-                        file_data = f.read()
-                    os.remove(file_path)
-                    job["status"] = "importing"
-                    job["stage_detail"] = "Uploading to Calibre..."
-                    book_id = await _upload_to_calibre(file_data, stuck_files[0])
-                    if book_id is not None:
-                        job["book_id"] = book_id
-                        job["status"] = "done"
-                        job["message"] = "Added to Calibre"
-                        job["stage_detail"] = "Added to Calibre"
-                    else:
-                        job["status"] = "done"
-                        job["message"] = "Uploaded — Calibre import may still be processing"
-                        job["stage_detail"] = job["message"]
-                    return
-
-                # No file in ingest — maybe already imported. The library answers
-                # that reliably; the OPDS search after it leads with the author
-                # and can name another of their books, so it is only a fallback.
-                job["status"] = "importing"
-                job["stage_detail"] = "Checking Calibre..."
-                book_id = await _resolve_calibre_id(title, author)
-                if book_id:
-                    job.update(book_id=book_id, book_id_confirmed=True, status="done",
-                               message="Already in Calibre", stage_detail="Already in Calibre")
-                    return
-                book_id = await _wait_for_calibre(title, timeout=15)
-                if book_id is not None:
-                    job["book_id"] = book_id
-                    job["status"] = "done"
-                    job["message"] = "Added to Calibre"
-                    job["stage_detail"] = "Added to Calibre"
-                    return
-
-                # Book is gone — CWA consumed it but failed to import.
-                # Delete Stacks history and force re-download.
-                logger.warning(f"[{job_id}] Stacks 'already downloaded' but book missing from Calibre and ingest dir — forcing re-download")
-                job["stage_detail"] = "Re-downloading (previous import failed)..."
-                redownload_result = await annas_scraper.stacks_force_redownload(md5)
-                if not redownload_result.get("success"):
-                    # Stacks re-download failed — try direct download as last resort
-                    recovered = await _try_direct_download(job_id, job, md5, title, author, detail)
-                    if not recovered:
-                        _fetch_failed(job, md5, title)
-                        return
-                    # _try_direct_download already uploaded via HTTP
-                else:
-                    pass  # Stacks re-download queued — fall through to wait for file
-
-            # Wait for file to appear in ingest dir (fresh Stacks download or re-download)
-            if job["status"] not in ("downloaded",):
-                job["status"] = "downloading"
-                job["stage_detail"] = "Waiting for download..."
-                appeared, stacks_failed = await _wait_for_file_in_ingest_or_stacks_fail(
-                    md5, timeout=180, exclude=pre_existing,
-                )
-                if appeared:
-                    job["filename"] = appeared
-                    logger.info(f"[{job_id}] File appeared in ingest: {appeared}")
-                elif stacks_failed:
-                    # Stacks reported failure — try direct download
-                    logger.warning(f"[{job_id}] Stacks download failed, attempting direct download")
-                    if await _try_direct_download(job_id, job, md5, title, author, detail):
-                        # _try_direct_download already uploaded via HTTP and set book_id
-                        pass
-                    else:
-                        _fetch_failed(job, md5, title)
-                    return
-                else:
-                    # Timeout — but file may have arrived late. Check ingest dir one more time.
-                    late_files = _ingest_ebook_files(exclude=pre_existing)
-                    if late_files:
-                        logger.info(f"[{job_id}] File arrived late in ingest dir: {late_files[0]}")
-                        job["filename"] = late_files[0]
-                        # Fall through to the "file is in ingest dir" block below
-                    else:
-                        # File truly not there — check OPDS, then try direct download
-                        logger.warning(f"[{job_id}] File didn't appear in ingest dir after Stacks OK")
-                        job["status"] = "importing"
-                        job["stage_detail"] = "Download may be delayed, checking Calibre..."
-                        book_id = await _wait_for_calibre(title, timeout=60)
-                        if book_id is not None:
-                            job["book_id"] = book_id
-                            job["status"] = "done"
-                            job["message"] = "Added to Calibre"
-                            job["stage_detail"] = "Added to Calibre"
-                        else:
-                            # One final ingest dir check (Stacks download may have just completed)
-                            final_files = _ingest_ebook_files(exclude=pre_existing)
-                            if final_files:
-                                logger.info(f"[{job_id}] File appeared during Calibre wait: {final_files[0]}")
-                                file_path = os.path.join(CWA_INGEST_PATH, final_files[0])
-                                with open(file_path, "rb") as f:
-                                    file_data = f.read()
-                                os.remove(file_path)
-                                job["status"] = "importing"
-                                job["stage_detail"] = "Uploading to Calibre..."
-                                book_id = await _upload_to_calibre(file_data, final_files[0])
-                                if book_id is not None:
-                                    job["book_id"] = book_id
-                                    job["status"] = "done"
-                                    job["message"] = "Added to Calibre"
-                                    job["stage_detail"] = "Added to Calibre"
-                                else:
-                                    job["status"] = "done"
-                                    job["message"] = "Uploaded — Calibre import may still be processing"
-                                    job["stage_detail"] = job["message"]
-                            else:
-                                logger.warning(f"[{job_id}] Timeout waiting for file and not in Calibre — attempting direct download")
-                                if await _try_direct_download(job_id, job, md5, title, author, detail):
-                                    pass
-                                else:
-                                    _fetch_failed(job, md5, title)
-                        return
-
-            # File is in ingest dir — read it, upload via HTTP, clean up
-            file_path = os.path.join(CWA_INGEST_PATH, job.get("filename", ""))
-            if file_path and os.path.isfile(file_path):
-                with open(file_path, "rb") as f:
-                    file_data = f.read()
-                os.remove(file_path)
-                job["status"] = "importing"
-                job["stage_detail"] = "Uploading to Calibre..."
-                book_id = await _upload_to_calibre(file_data, job["filename"])
-            else:
-                # Fallback: file path lost, try OPDS
-                job["status"] = "importing"
-                job["stage_detail"] = "Checking Calibre..."
-                book_id = await _wait_for_calibre(title, timeout=60)
-
-        # Final status
-        if job["status"] != "done":
-            if job.get("book_id") or (book_id is not None):
-                if not job.get("book_id"):
-                    job["book_id"] = book_id
-                job["status"] = "done"
-                job["message"] = "Added to Calibre"
-                job["stage_detail"] = "Added to Calibre"
-            else:
-                job["status"] = "done"
-                job["message"] = "Uploaded — Calibre import may still be processing"
-                job["stage_detail"] = job["message"]
+        _fetch_failed(job, md5, title)
 
     except CalibreUnreachable as e:
-        # From the Stacks routes, which call _upload_to_calibre directly.
         job["status"] = "failed"
         job["code"] = "calibre_down"
         job["message"] = job["stage_detail"] = (
@@ -2203,12 +1677,6 @@ async def _process_download(job_id: str, md5: str, title: str, author: str, deta
         job["stage_detail"] = job["message"]
         logger.exception(f"[{job_id}] Download failed for {md5}")
     finally:
-        # Always sweep stragglers — the upload path os.removes the file it consumed,
-        # so anything still here under our pre_existing diff is a duplicate Stacks
-        # delivery, a partial download, or an unrelated arrival. Leaving it would
-        # poison the next job (this is exactly how the wrong-book-emailed bug
-        # manifested before the snapshot was added).
-        _cleanup_unconsumed_ingest_files(job_id, pre_existing)
         # The Kindle send, the outcome and the Slack line all happen in
         # _settle_job, the single point where a share ends: the early `return`
         # paths above set status before exiting and still arrive here.
@@ -2288,8 +1756,7 @@ async def _maybe_send_to_kindle(job_id: str, title: str) -> None:
     bid = job.get("book_id") or 0
     looked = job.get("code") == "calibre_id"  # the upload step looked and gave up
     if bid > 0 and not job.get("book_id_confirmed"):
-        # An id no upload step checked, such as one the Stacks routes took
-        # straight from an OPDS search. Confirm it before emailing anything.
+        # An id no upload step checked. Confirm it before emailing anything.
         bid = await _confirm_calibre_id(job, job.get("title") or title,
                                         job.get("author") or "", bid) or 0
         looked = True
@@ -2564,7 +2031,7 @@ def _start_rerun(parent_id: str, rescue: dict) -> None:
         asyncio.create_task(_process_photo(child_id))
         return
     asyncio.create_task(_process_download(
-        child_id, rescue.get("md5"), rescue.get("title", ""), rescue.get("author", ""), None,
+        child_id, rescue.get("md5"), rescue.get("title", ""), rescue.get("author", ""),
     ))
 
 
@@ -2826,9 +2293,10 @@ async def _rescue_loop():
         await asyncio.sleep(RESCUE_TICK_SECONDS)
 
 
-# A share from a phone can arrive in several shapes: an Anna's Archive book page,
-# a libgen link carrying ?md5=, or the bare hash. All of them identify the same
-# file, so take any of them rather than insisting on one site's URL format.
+# A share from a phone can arrive in several shapes: a libgen page or link
+# carrying ?md5=, an old Anna's Archive /md5/ link, or the bare hash. All of them
+# name the same file hash, which is what libgen serves by, so take any of them
+# rather than insisting on one site's URL format.
 _MD5_ANYWHERE_RE = _re.compile(r"(?<![a-f0-9])([a-f0-9]{32})(?![a-f0-9])", _re.IGNORECASE)
 _PERCENT_ESCAPE_RE = _re.compile(r"%[0-9A-Fa-f]{2}")
 
@@ -2839,19 +2307,17 @@ def extract_md5(shared: str | None) -> str | None:
     return match.group(1).lower() if match else None
 
 
-_MD5_IN_PAGE_RE = _re.compile(
-    r"(?:/md5/|/slow_download/|/fast_download/|md5=)([a-fA-F0-9]{32})"
-)
+_MD5_IN_PAGE_RE = _re.compile(r"(?:/md5/|md5=)([a-fA-F0-9]{32})")
 
 
 def _md5_from_page(page: str | None) -> str | None:
-    """Recover a book's md5 from the Anna's Archive page the caller posted.
+    """Recover a book's md5 from the page the caller posted.
 
-    An AA detail page names its own md5 in every download link on it, while a
-    "readers also enjoyed" recommendation is linked once, so the most frequent
-    hash is the page's own book. This is the recovery path for a shortcut whose
-    URL variable resolved to nothing, which happened on 2026-09-06 with the
-    whole 263 KB page arriving alongside three empty headers.
+    A book page names its own md5 in every download link on it, while a related
+    book is linked once, so the most frequent hash is the page's own book. This
+    is the recovery path for a shortcut whose URL variable resolved to nothing,
+    which happened on 2026-09-06 with the whole page arriving alongside three
+    empty headers.
     """
     if not page:
         return None
@@ -2864,63 +2330,9 @@ def _md5_from_page(page: str | None) -> str | None:
     return max(counts, key=lambda h: counts[h])
 
 
-def _detail_from_page(page: str | None, md5: str):
-    """Parse a detail page the caller sent us, if it looks usable.
-
-    Returns None rather than raising for anything odd: a book that arrives with
-    a broken page should still download by hash, which is the common case.
-    """
-    if not page or not annas_scraper:
-        return None
-    if len(page) > MAX_PAGE_BYTES:
-        logger.warning(
-            "Ignoring a %d byte page for %s, over the %d limit",
-            len(page), md5, MAX_PAGE_BYTES,
-        )
-        return None
-    try:
-        detail = annas_scraper.parse_detail(page, md5)
-    except Exception as e:
-        logger.warning(f"Could not parse the posted page for {md5}: {type(e).__name__}: {e}")
-        return None
-    if not detail:
-        return None
-    # A page that parsed but yielded nothing useful is worse than no page: it
-    # would shadow the title the share sheet did supply.
-    if not detail.title or is_placeholder(detail.title):
-        return None
-    # A site's own name is not a book's: libgen's ads.php page is titled
-    # "Library Genesis", and the library names the book once it is imported.
-    if normalize_title(detail.title) in (normalize_title("Unknown"), normalize_title("Anna's Archive"),
-                                         normalize_title("Library Genesis")):
-        return None
-    logger.info(
-        "Parsed the posted page for %s: %r by %r (%d mirrors)",
-        md5, detail.title, detail.author, len(detail.mirror_urls or []),
-    )
-    return detail
-
-
-async def _detail_best_effort(md5: str):
-    """Anna's Archive metadata if it is quick, otherwise nothing.
-
-    Never let it hold up the download: sharing a link should feel instant, and
-    the md5 alone is enough to fetch the book.
-    """
-    if not annas_scraper:
-        return None
-    try:
-        return await asyncio.wait_for(
-            annas_scraper.get_detail(md5), timeout=ANNAS_DETAIL_TIMEOUT,
-        )
-    except Exception as e:
-        logger.info(f"Skipping Anna's Archive metadata for {md5}: {type(e).__name__}")
-        return None
-
-
 @app.post("/api/download-url")
 async def download_url(request: Request):
-    """iOS Shortcut endpoint - accept an AA URL, kick off async download, return job_id.
+    """iOS Shortcut endpoint - accept a libgen link or md5, kick off async download, return job_id.
 
     Every answer carries a `message` the phone can show, and every answer past
     the key check carries a job id the phone can wait on. None is a 5xx on
@@ -2988,11 +2400,10 @@ async def _accept_share(request: Request, rescue_of: str | None = None):
     url = None
 
     kindle_email = None
-    # An optional title/author from the caller. Anna's Archive is 403 behind
-    # DDoS-Guard from this network, so its detail page cannot supply them, and
-    # without a name the libgen title fallback has nothing to search for — which
-    # is how Obviously Awesome failed on 2026-09-04 with the book on libgen all
-    # along. iOS Shortcuts has the shared page's title to hand.
+    # An optional title/author from the caller. Without a name the libgen title
+    # fallback has nothing to search for when libgen has no file for the shared
+    # hash, which is how Obviously Awesome failed on 2026-09-04 with the book on
+    # libgen all along. iOS Shortcuts has the shared page's title to hand.
     given_title = None
     given_author = None
     given_page = None
@@ -3019,8 +2430,7 @@ async def _accept_share(request: Request, rescue_of: str | None = None):
     else:
         raw = body.decode("utf-8", errors="replace").strip()
         # A raw body is either the shared link, which is how the oldest caller
-        # posts, or the Anna's Archive page, which is how the generated
-        # shortcut posts. Query params carry the url in the second case, and a
+        # posts, or the shared page, which is how the generated shortcut posts. Query params carry the url in the second case, and a
         # page is recognisable as markup, so the two never collide.
         if raw[:400].lstrip().lower().startswith(("<!doctype", "<html")):
             given_page = raw
@@ -3104,7 +2514,7 @@ async def _accept_share(request: Request, rescue_of: str | None = None):
             asyncio.create_task(_post_slack(warning))
         return _rejected(
             warning,
-            "No book on the shared page. Let the Anna's Archive page "
+            "No book on the shared page. Let the libgen page "
             "finish loading, then share it again.",
             "no_book_on_page",
         )
@@ -3116,8 +2526,8 @@ async def _accept_share(request: Request, rescue_of: str | None = None):
                 f"⚠️ A share arrived with a link that names no book: {url[:200]}"
             ))
         return _rejected(
-            "\u26a0\ufe0f That link names no book. Share an Anna's Archive book page.",
-            "Share an Anna's Archive or libgen book link (or the book's "
+            "\u26a0\ufe0f That link names no book. Share a libgen book page.",
+            "Share a libgen book page or link (or the book's "
             f"md5). Nothing book-shaped in: {url[:200]}",
             "no_book_in_link",
         )
@@ -3171,7 +2581,7 @@ async def _accept_share(request: Request, rescue_of: str | None = None):
         return {"status": "ok", "job_id": jid, "title": job["title"],
                 "author": job["author"], "message": message}
 
-    if not annas_scraper:
+    if not libgen_scraper:
         text = "\u26a0\ufe0f book-search is still starting. Share it again in a minute."
         job_id = _tombstone(text, "starting", outcome="failed")
         return {"status": "failed", "job_id": job_id, "message": text, "detail": text}
@@ -3191,18 +2601,11 @@ async def _accept_share(request: Request, rescue_of: str | None = None):
         rescue["agent_files"] = rescue.get("agent_files", 0) + 1
         _save_rescues()
 
-    # A page posted by the caller is the best source we have: Anna's Archive is
-    # human-only for us, so a phone holding the rendered page knows things this
-    # server cannot fetch. The author especially — without it the libgen
-    # fallback can only match on title and has to refuse anything ambiguous.
-    detail = _detail_from_page(given_page, md5) or await _detail_best_effort(md5)
-
     # Clean the shared title once, here, so the Kindle subject and the ingest
-    # filename get the book's name rather than "Obviously Awesome - Anna's
-    # Archive". A parsed page wins over it, since it carries the author too.
+    # filename get the book's name rather than the site's.
     given_title = _clean_shared_title(given_title) or None
-    title = (detail.title if detail else None) or given_title or "Unknown"
-    author = (detail.author if detail else None) or given_author or "Unknown Author"
+    title = given_title or "Unknown"
+    author = given_author or "Unknown Author"
     if rescue_of:
         # The agent's copy is the shared book. Its own name would come from the
         # agent or a page, and its answers go back to the agent; this is the
@@ -3227,7 +2630,7 @@ async def _accept_share(request: Request, rescue_of: str | None = None):
     if rescue_of:
         job.update(rescue_of=rescue_of, kind="agent")
     _download_jobs[job_id] = job
-    asyncio.create_task(_process_download(job_id, md5, title, author, detail))
+    asyncio.create_task(_process_download(job_id, md5, title, author))
     if not rescue_of:
         # The agent's shares are quiet: their outcome is in the rescue's report.
         _journal_write(job_id, job)
@@ -3987,14 +3390,6 @@ async def mam_status():
     return result
 
 
-@app.get("/stacks-status")
-async def stacks_status():
-    """Check Stacks download manager status."""
-    if not annas_scraper:
-        return {"available": False}
-    return await annas_scraper.get_stacks_status()
-
-
 @app.get("/sources")
 async def get_sources():
     """Get status of all configured search sources."""
@@ -4002,13 +3397,9 @@ async def get_sources():
     sources = {
         "abb": {"name": "AudioBookBay", "type": "audiobook", "available": scraper is not None},
         "mam": {"name": "MyAnonamouse", "type": "both", "available": mam_scraper is not None and bool(current_mam_id())},
-        "annas": {"name": "Anna's Archive", "type": "ebook", "available": annas_scraper is not None},
         "libgen": {"name": "Library Genesis", "type": "ebook", "available": libgen_scraper is not None},
         "openlib": {"name": "Open Library", "type": "ebook", "available": openlib_scraper is not None},
     }
-    # Check Stacks
-    stacks = await annas_scraper.get_stacks_status() if annas_scraper else {"available": False}
-    sources["stacks"] = {"name": "Stacks (Download Manager)", "type": "download", "available": stacks.get("available", False)}
     return sources
 
 
@@ -4091,8 +3482,6 @@ async def search_books(
 
     # Ebook sources
     if content_type in ("all", "ebook"):
-        if annas_scraper:
-            tasks.append(("annas", annas_scraper.search(q)))
         if libgen_scraper:
             tasks.append(("libgen", libgen_scraper.search(q)))
         if openlib_scraper:
@@ -4107,23 +3496,11 @@ async def search_books(
     all_results = await asyncio.gather(*coros, return_exceptions=True)
 
     results = []
-    annas_failed = False
     for label, r in zip(labels, all_results):
         if isinstance(r, list):
             results.extend(r)
         elif isinstance(r, Exception):
             logger.warning(f"Search source {label} failed: {r}")
-            if label == "annas":
-                annas_failed = True
-
-    # If Anna's Archive failed and LibGen returned no results, retry LibGen
-    if annas_failed and not any(r.source == "libgen" for r in results) and libgen_scraper:
-        logger.info("Anna's Archive failed — falling back to LibGen")
-        try:
-            libgen_results = await libgen_scraper.search(q)
-            results.extend(libgen_results)
-        except Exception as e:
-            logger.warning(f"LibGen fallback also failed: {e}")
 
     # Filter by content_type if specified
     if content_type == "audiobook":
@@ -4134,8 +3511,8 @@ async def search_books(
     # Deduplicate by title similarity (prefer sources with more metadata)
     results = _deduplicate_results(results)
 
-    # Source priority: Anna's > MAM > LibGen > Open Library > ABB
-    source_order = {"annas": 0, "mam": 1, "libgen": 2, "openlib": 3, "abb": 4}
+    # Source priority: MAM > LibGen > Open Library > ABB
+    source_order = {"mam": 1, "libgen": 2, "openlib": 3, "abb": 4}
     results.sort(key=lambda x: source_order.get(x.source, 5))
 
     # Enrich missing covers from Open Library (non-blocking, best-effort)
@@ -4151,7 +3528,7 @@ def _deduplicate_results(results: list[AudiobookResult]) -> list[AudiobookResult
     """Remove duplicate results across sources by normalizing titles."""
     seen: dict[str, AudiobookResult] = {}
     # Source priority for dedup (keep the one from the better source)
-    source_priority = {"annas": 0, "mam": 1, "libgen": 2, "openlib": 3, "abb": 4}
+    source_priority = {"mam": 1, "libgen": 2, "openlib": 3, "abb": 4}
 
     for r in results:
         # Normalize title for comparison
@@ -4186,11 +3563,6 @@ async def get_book_detail(book_id: str):
             raise HTTPException(status_code=500, detail="MAM scraper not configured")
         torrent_id = book_id[4:]
         detail = await mam_scraper.get_detail(torrent_id)
-    elif book_id.startswith("annas:"):
-        if not annas_scraper:
-            raise HTTPException(status_code=500, detail="Anna's Archive scraper not configured")
-        md5 = book_id[6:]
-        detail = await annas_scraper.get_detail(md5)
     elif book_id.startswith("libgen:"):
         if not libgen_scraper:
             raise HTTPException(status_code=500, detail="LibGen scraper not configured")
@@ -4235,108 +3607,23 @@ async def download_book(request: Request):
 
 
 async def _download_ebook(req: DownloadRequest, author: str, title: str):
-    """Handle ebook downloads — route to CWA ingest folder via Stacks or direct download."""
+    """Handle ebook downloads: fetch the file and drop it in the CWA ingest folder."""
     # Check CWA for duplicates (unless force)
     if not req.force:
         await _check_cwa_duplicate(title, author)
 
-    if req.source in ("annas", "libgen"):
-        # Extract MD5 for Stacks download
-        md5 = None
-        if req.source == "annas":
-            md5_match = _re.search(r"/md5/([a-f0-9]+)", req.magnet_url, _re.IGNORECASE)
-            if md5_match:
-                md5 = md5_match.group(1)
-        elif req.source == "libgen":
-            md5_match = _re.search(r"md5=([a-f0-9]+)", req.magnet_url, _re.IGNORECASE)
-            if not md5_match:
-                md5_match = _re.search(r"/main/([a-f0-9]+)", req.magnet_url, _re.IGNORECASE)
-            if md5_match:
-                md5 = md5_match.group(1)
-
-        # Try direct download first (faster, more reliable than Stacks)
-        if req.source == "annas" and annas_scraper:
-            try:
-                file_data, filename = await annas_scraper.download_file(req.magnet_url)
-                if file_data:
-                    if not filename:
-                        ext = ".epub"
-                        if file_data[:4] == b"%PDF":
-                            ext = ".pdf"
-                        filename = f"{author} - {title}{ext}"
-                    save_path = _publish_ingest_file(file_data, filename)
-                    logger.info(f"Ebook saved to CWA ingest: {save_path}")
-                    return {"status": "ok", "message": f"Ebook saved → Calibre Library ({filename})"}
-            except Exception as e:
-                logger.warning(f"Direct download failed: {e}")
-
-        # LibGen direct: AA's md5 IS libgen's md5, so an Anna's-Archive pick can be
-        # fetched from the libgen mirror AA itself links. Preferred over Stacks —
-        # AA's own /slow_download/ now serves a challenge FlareSolverr times out on
-        # and /fast_download/ is paid, so every Stacks attempt since 2026-05-01 has
-        # failed. This path needs no challenge solving.
-        if md5 and libgen_scraper:
-            try:
-                file_data, filename = await libgen_scraper.download_file(md5)
-                if file_data:
-                    save_path = _publish_ingest_file(file_data, filename)
-                    logger.info(f"Ebook saved to CWA ingest via libgen: {save_path}")
-                    return {"status": "ok",
-                            "message": f"Ebook saved → Calibre Library ({filename})"}
-            except Exception as e:
-                logger.warning(f"LibGen direct download failed: {e}")
-
-        # Fallback: try Stacks (async queue, file lands in shared NFS)
-        if md5 and annas_scraper:
-            stacks_result = await annas_scraper.download_via_stacks(md5)
-            if stacks_result.get("success"):
-                return {"status": "ok", "message": stacks_result["message"]}
-            logger.warning(f"Stacks download also failed: {stacks_result.get('error')}")
-
-        if req.source == "annas":
-            raise HTTPException(status_code=502, detail="All download methods failed for Anna's Archive")
-
-        if req.source == "libgen":
-            # LibGen: download from library.lol mirror
-            try:
-                async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
-                    # library.lol page has the actual download link
-                    r = await client.get(req.magnet_url)
-                    r.raise_for_status()
-                    from bs4 import BeautifulSoup
-                    soup = BeautifulSoup(r.text, "html.parser")
-                    dl_link = soup.find("a", href=_re.compile(r"\.epub|\.pdf|\.mobi|cloudflare|get\.php", _re.IGNORECASE))
-                    if dl_link:
-                        dl_url = dl_link.get("href", "")
-                        if not dl_url.startswith("http"):
-                            dl_url = f"https://library.lol{dl_url}"
-                        file_resp = await client.get(dl_url)
-                        file_resp.raise_for_status()
-
-                        filename = None
-                        cd = file_resp.headers.get("content-disposition", "")
-                        fname_match = _re.search(r'filename[*]?=["\']?([^"\';\n]+)', cd)
-                        if fname_match:
-                            filename = fname_match.group(1).strip()
-                            # Validate extension
-                            valid_ext = (".epub", ".pdf", ".mobi", ".azw3", ".djvu", ".cbz", ".cbr", ".fb2")
-                            if not any(filename.lower().endswith(ext) for ext in valid_ext):
-                                filename = None
-                        if not filename:
-                            ext = ".epub"
-                            if file_resp.content[:4] == b"%PDF":
-                                ext = ".pdf"
-                            filename = f"{author} - {title}{ext}"
-
-                        save_path = _publish_ingest_file(file_resp.content, filename)
-                        logger.info(f"LibGen ebook saved to CWA ingest: {save_path}")
-                        return {"status": "ok", "message": f"Ebook saved → Calibre Library ({filename})"}
-                    else:
-                        raise HTTPException(status_code=502, detail="Could not find download link on LibGen mirror page")
-            except HTTPException:
-                raise
-            except Exception as e:
-                raise HTTPException(status_code=502, detail=f"LibGen download failed: {e}")
+    if req.source == "libgen":
+        md5_match = _re.search(r"md5=([a-f0-9]{32})", req.magnet_url, _re.IGNORECASE)
+        if not md5_match:
+            raise HTTPException(status_code=400, detail="That libgen link names no md5")
+        if not libgen_scraper:
+            raise HTTPException(status_code=500, detail="LibGen scraper not configured")
+        file_data, filename = await libgen_scraper.download_file(md5_match.group(1).lower())
+        if not file_data:
+            raise HTTPException(status_code=502, detail="LibGen download failed")
+        save_path = _publish_ingest_file(file_data, filename)
+        logger.info(f"Ebook saved to CWA ingest via libgen: {save_path}")
+        return {"status": "ok", "message": f"Ebook saved → Calibre Library ({filename})"}
 
     elif req.source == "mam":
         # MAM ebook: download .torrent → qBittorrent with CWA ingest path
@@ -4938,7 +4225,6 @@ async def web_ui():
             --accent-purple: #7a6aaa;
             --badge-mam: #6a5acd;
             --badge-abb: #4a7a8a;
-            --badge-annas: #8a6a3a;
             --badge-libgen: #3a6a8a;
             --badge-openlib: #5a7a5a;
             --badge-audiobook: #3a6a5a;
@@ -5338,7 +4624,6 @@ async def web_ui():
 
         .badge-mam { background: var(--badge-mam); color: #fff; }
         .badge-abb { background: var(--badge-abb); color: #fff; }
-        .badge-annas { background: var(--badge-annas); color: #fff; }
         .badge-libgen { background: var(--badge-libgen); color: #fff; }
         .badge-openlib { background: var(--badge-openlib); color: #fff; }
         .badge-audiobook { background: var(--badge-audiobook); color: #d0ffe0; }
@@ -5667,7 +4952,6 @@ async def web_ui():
             <nav class="nav-links">
                 <a href="https://audiobookshelf.viktorbarzin.me" target="_blank">Audiobookshelf</a>
                 <a href="https://calibre.viktorbarzin.me" target="_blank">Calibre Library</a>
-                <a href="https://stacks.viktorbarzin.me" target="_blank">Stacks</a>
                 <a href="#" onclick="showMamSetup(); return false;" id="mamLink" style="opacity:0.5">MAM Setup</a>
             </nav>
         </div>
@@ -5834,7 +5118,6 @@ async def web_ui():
         const m = {
             mam: ['MAM', 'badge-mam'],
             abb: ['ABB', 'badge-abb'],
-            annas: ["Anna's", 'badge-annas'],
             libgen: ['LibGen', 'badge-libgen'],
             openlib: ['OpenLib', 'badge-openlib'],
         };
@@ -5880,7 +5163,7 @@ async def web_ui():
             } else {
                 const counts = {};
                 results.forEach(b => counts[b.source] = (counts[b.source] || 0) + 1);
-                const shortNames = { mam: 'MAM', annas: "Anna's", libgen: 'LibGen', openlib: 'OpenLib', abb: 'ABB' };
+                const shortNames = { mam: 'MAM', libgen: 'LibGen', openlib: 'OpenLib', abb: 'ABB' };
                 const breakdown = Object.entries(counts).map(([s, c]) => `${shortNames[s] || s}: ${c}`).join(', ');
                 showStatus(`Found ${results.length} results — ${breakdown}`, 'success');
             }
@@ -5899,7 +5182,7 @@ async def web_ui():
 
     function sourceName(source) {
         const names = {
-            mam: 'MyAnonamouse', annas: "Anna's Archive", libgen: 'Library Genesis',
+            mam: 'MyAnonamouse', libgen: 'Library Genesis',
             openlib: 'Open Library', abb: 'AudioBookBay'
         };
         return names[source] || source;
@@ -5945,7 +5228,7 @@ async def web_ui():
     }
 
     function buildSourceFilterTabs(results) {
-        const sourceOrder = ['annas', 'mam', 'libgen', 'openlib', 'abb'];
+        const sourceOrder = ['mam', 'libgen', 'openlib', 'abb'];
         const present = {};
         results.forEach(b => present[b.source] = (present[b.source] || 0) + 1);
         const sources = sourceOrder.filter(s => present[s]).concat(Object.keys(present).filter(s => !sourceOrder.includes(s)));
@@ -5953,7 +5236,7 @@ async def web_ui():
         const container = document.getElementById('sourceFilterTabs');
         if (!sources.length) { container.style.display = 'none'; return; }
 
-        const shortNames = { mam: 'MAM', annas: "Anna's", libgen: 'LibGen', openlib: 'OpenLib', abb: 'ABB' };
+        const shortNames = { mam: 'MAM', libgen: 'LibGen', openlib: 'OpenLib', abb: 'ABB' };
         container.style.display = 'flex';
         container.innerHTML = `<button class="filter-tab ${activeSourceFilter === 'all' ? 'active' : ''}" data-source="all" onclick="setSourceFilter(this)">All Sources</button>`
             + sources.map(s => `<button class="filter-tab ${activeSourceFilter === s ? 'active' : ''}" data-source="${s}" onclick="setSourceFilter(this)">${shortNames[s] || s} (${present[s]})</button>`).join('');
@@ -5975,7 +5258,7 @@ async def web_ui():
         const el = document.getElementById('results');
         if (!results.length) { el.innerHTML = ''; return; }
 
-        const sourceOrder = ['annas', 'mam', 'libgen', 'openlib', 'abb'];
+        const sourceOrder = ['mam', 'libgen', 'openlib', 'abb'];
         const grouped = {};
         results.forEach(b => {
             (grouped[b.source] = grouped[b.source] || []).push(b);
@@ -6022,7 +5305,7 @@ async def web_ui():
 
             const dest = currentContentType === 'ebook' ? 'Calibre Library' : 'Audiobookshelf';
             const via = currentContentType === 'ebook'
-                ? (currentSource === 'annas' || currentSource === 'libgen' ? 'via Stacks → CWA ingest' : 'CWA auto-ingest')
+                ? (currentSource === 'libgen' ? 'libgen → CWA ingest' : 'CWA auto-ingest')
                 : 'qBittorrent';
             document.getElementById('modalDestination').innerHTML =
                 `&#8594; <strong>${dest}</strong> <span style="opacity:0.7">(${via})</span>`;

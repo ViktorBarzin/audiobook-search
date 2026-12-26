@@ -107,12 +107,6 @@ async def poll_forever() -> None:
     )
 
     store = build_store()
-    # libgen only. Anna's Archive is deliberately NOT wired in: it answers us
-    # solely while a human-passed captcha is fresh in the shared browser, which
-    # lapses after about twenty minutes, so in practice it would be unavailable
-    # almost every cycle (Viktor's call, 2026-08-16). backend/goodreads/
-    # annas_source.py is kept for ad-hoc lookups, and re-enabling it here is one
-    # argument: GoodreadsSync(..., fallback_source=AnnasSource()).
     source = LibGenScraper()
     etag: str | None = None
 

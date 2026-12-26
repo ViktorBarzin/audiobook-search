@@ -10,8 +10,9 @@ conversion died with FileNotFoundError, the book never reached the library, and
 the Kindle send was skipped ("No Calibre id"). The Backman collection missed the
 same fate by seventeen seconds half an hour later.
 
-Two rules come out of it: the cleanup leaves Calibre's uploads to Calibre, and the
-id lookup keeps waiting while Calibre still has an upload in the folder.
+The rule that came out of it: the id lookup keeps waiting while Calibre still has
+an upload in the folder. The end-of-job cleanup itself is gone, along with the
+download manager whose deliveries it tidied up after.
 """
 
 import pytest
@@ -37,31 +38,6 @@ def fast_lookup(monkeypatch):
     monkeypatch.setattr(bs_main, "CALIBRE_ID_INTERVAL", 0)
     monkeypatch.setattr(bs_main, "CALIBRE_ID_ATTEMPTS", 3)
     monkeypatch.setattr(bs_main, "CALIBRE_IMPORT_MAX_WAIT", 60)
-
-
-def test_cleanup_leaves_a_calibre_upload_to_calibre(ingest):
-    _write(ingest / CWA_UPLOAD)
-    _write(ingest / "stray.epub")
-
-    removed = bs_main._cleanup_unconsumed_ingest_files("job", pre_existing=set())
-
-    assert removed == ["stray.epub"]
-    assert (ingest / CWA_UPLOAD).exists(), "Calibre was still importing this"
-
-
-def test_cleanup_leaves_a_new_format_upload_alone(ingest):
-    _write(ingest / CWA_FORMAT_UPLOAD)
-
-    assert bs_main._cleanup_unconsumed_ingest_files("job", pre_existing=set()) == []
-    assert (ingest / CWA_FORMAT_UPLOAD).exists()
-
-
-def test_a_calibre_upload_is_never_taken_for_a_download(ingest):
-    """The Stacks "stuck file" path re-uploads and deletes whatever this returns."""
-    _write(ingest / CWA_UPLOAD)
-    _write(ingest / "Delivered by Stacks.epub")
-
-    assert bs_main._ingest_ebook_files() == ["Delivered by Stacks.epub"]
 
 
 def test_only_calibre_named_files_count_as_its_uploads():
@@ -156,7 +132,7 @@ async def test_a_slow_pdf_import_still_reaches_the_kindle(ingest, monkeypatch):
            "md5": md5, "message": "", "kindle_email": "reader@kindle.com"}
     monkeypatch.setattr(bs_main, "_download_jobs", {"j": job})
 
-    await bs_main._process_download("j", md5, "Remember Me", "Sophie Kinsella", None)
+    await bs_main._process_download("j", md5, "Remember Me", "Sophie Kinsella")
 
     assert not state["lost"], "book-search deleted Calibre's upload before it was imported"
     assert sent.get("args") == (511, "reader@kindle.com")

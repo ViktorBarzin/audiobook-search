@@ -54,13 +54,6 @@ async def test_a_refused_upload_fails_the_job_and_says_why(monkeypatch):
         async def download_file(self, md5):
             return PDF_WITH_STRAY_BYTES, "Herman Melville - Moby-Dick_ or, The Whale - libgen.li.pdf"
 
-    class Stacks:
-        called = False
-
-        async def download_via_stacks(self, md5):
-            Stacks.called = True
-            return {"success": False}
-
     async def refused(data, filename):
         return None
 
@@ -71,7 +64,6 @@ async def test_a_refused_upload_fails_the_job_and_says_why(monkeypatch):
         return _noop()
 
     monkeypatch.setattr(bs_main, "libgen_scraper", Libgen())
-    monkeypatch.setattr(bs_main, "annas_scraper", Stacks())
     monkeypatch.setattr(bs_main, "_upload_to_calibre", refused)
     monkeypatch.setattr(bs_main, "_post_slack", record)
     monkeypatch.setattr(bs_main, "_ttl_cleanup_job", _noop)
@@ -80,9 +72,8 @@ async def test_a_refused_upload_fails_the_job_and_says_why(monkeypatch):
            "md5": md5, "message": "", "kindle_email": None}
     monkeypatch.setattr(bs_main, "_download_jobs", {"j": job})
 
-    await bs_main._process_download("j", md5, "Moby-Dick; or, The Whale", "Herman Melville", None)
+    await bs_main._process_download("j", md5, "Moby-Dick; or, The Whale", "Herman Melville")
 
     assert job["status"] == "failed"
     assert "did not accept" in job["message"]
-    assert not Stacks.called, "Stacks would only fetch the same file again"
     assert len(posted) == 1 and "Moby-Dick" in posted[0]

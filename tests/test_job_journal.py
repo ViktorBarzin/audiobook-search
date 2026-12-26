@@ -16,7 +16,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 import backend.main as bs_main
-from backend.annas import AnnasArchiveScraper
 
 MD5 = "5b6e6e722084ab2d8fdef68a30fe132b"
 
@@ -41,9 +40,8 @@ def client(monkeypatch, slack):
     monkeypatch.setattr(bs_main, "API_KEY", "test-key")
     monkeypatch.setattr(bs_main, "_process_download", _noop)
     monkeypatch.setattr(bs_main, "_notify_slack", _noop)
-    monkeypatch.setattr(bs_main, "_detail_best_effort", _noop)
     monkeypatch.setattr(bs_main, "_ttl_cleanup_job", _noop)
-    monkeypatch.setattr(bs_main, "annas_scraper", AnnasArchiveScraper())
+    monkeypatch.setattr(bs_main, "libgen_scraper", object())
     monkeypatch.setattr(bs_main, "_download_jobs", {})
     return TestClient(bs_main.app)
 
@@ -84,7 +82,6 @@ async def test_a_finished_job_removes_its_entry(monkeypatch, slack, state_dir):
 
     monkeypatch.setattr(bs_main, "libgen_scraper", Nothing())
     monkeypatch.setattr(bs_main, "_libgen_find_file", no_title_match)
-    monkeypatch.setattr(bs_main, "annas_scraper", None)
     monkeypatch.setattr(bs_main, "_ttl_cleanup_job", _noop)
     job = {"status": "queued", "title": "Remember Me?", "author": "Sophie Kinsella",
            "md5": MD5, "message": "", "kindle_email": None}
@@ -92,7 +89,7 @@ async def test_a_finished_job_removes_its_entry(monkeypatch, slack, state_dir):
     bs_main._journal_write("j", job)
     assert entry(state_dir, "j").exists()
 
-    await bs_main._process_download("j", MD5, "Remember Me?", "Sophie Kinsella", None)
+    await bs_main._process_download("j", MD5, "Remember Me?", "Sophie Kinsella")
 
     assert not entry(state_dir, "j").exists()
 

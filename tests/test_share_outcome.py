@@ -83,7 +83,7 @@ def register(monkeypatch, kindle_email=ANCA, title="Remember Me?", author="Sophi
 async def test_a_delivered_book_ends_with_one_success_line(pipeline, slack, monkeypatch):
     job = register(monkeypatch)
 
-    await bs_main._process_download("j", MD5, "Remember Me?", "Sophie Kinsella", None)
+    await bs_main._process_download("j", MD5, "Remember Me?", "Sophie Kinsella")
 
     assert pipeline == [(511, ANCA)]
     assert job["finished"] is True
@@ -100,7 +100,7 @@ async def test_a_delivered_book_ends_with_one_success_line(pipeline, slack, monk
 async def test_a_calibre_only_share_says_it_reached_calibre(pipeline, slack, monkeypatch):
     job = register(monkeypatch, kindle_email=None)
 
-    await bs_main._process_download("j", MD5, "Remember Me?", "Sophie Kinsella", None)
+    await bs_main._process_download("j", MD5, "Remember Me?", "Sophie Kinsella")
 
     assert pipeline == []
     assert job["outcome"] == "done"
@@ -119,10 +119,9 @@ async def test_a_failed_share_says_why_on_the_phone_and_in_slack(pipeline, slack
 
     monkeypatch.setattr(bs_main, "libgen_scraper", Nothing())
     monkeypatch.setattr(bs_main, "_libgen_find_file", no_title_match)
-    monkeypatch.setattr(bs_main, "annas_scraper", None)
     job = register(monkeypatch)
 
-    await bs_main._process_download("j", MD5, "Remember Me?", "Sophie Kinsella", None)
+    await bs_main._process_download("j", MD5, "Remember Me?", "Sophie Kinsella")
 
     assert job["finished"] is True
     assert job["outcome"] == "failed"
@@ -146,7 +145,7 @@ async def test_a_kindle_step_that_raises_still_finishes_the_job(pipeline, slack,
     monkeypatch.setattr(bs_main, "_ttl_cleanup_job", record_ttl)
     job = register(monkeypatch)
 
-    await bs_main._process_download("j", MD5, "Remember Me?", "Sophie Kinsella", None)
+    await bs_main._process_download("j", MD5, "Remember Me?", "Sophie Kinsella")
     await asyncio.sleep(0)
 
     assert job["finished"] is True
@@ -165,7 +164,7 @@ async def test_the_job_is_finished_before_slack_is_told(pipeline, monkeypatch):
     monkeypatch.setattr(bs_main, "_post_slack", slow_slack)
     register(monkeypatch)
 
-    await bs_main._process_download("j", MD5, "Remember Me?", "Sophie Kinsella", None)
+    await bs_main._process_download("j", MD5, "Remember Me?", "Sophie Kinsella")
 
     assert seen["finished_when_posting"] is True
 
@@ -184,14 +183,14 @@ async def test_an_opds_id_for_another_book_by_the_author_is_not_sent(pipeline, m
     monkeypatch.setattr(bs_main, "_upload_to_calibre", opds_guess)
     job = register(monkeypatch, title="Neuromancer", author="William Gibson")
 
-    await bs_main._process_download("j", MD5, "Neuromancer", "William Gibson", None)
+    await bs_main._process_download("j", MD5, "Neuromancer", "William Gibson")
 
     assert pipeline == [(498, ANCA)]
     assert job["book_id"] == 498
 
 
 async def test_the_kindle_step_confirms_an_id_no_upload_step_checked(pipeline, monkeypatch, tmp_path):
-    """The Stacks routes still take their id straight from an OPDS search."""
+    """An id that no upload step confirmed is checked before anything is emailed."""
     lib = make_library(tmp_path / "stacks", [
         (263, "CISSP Official Study Guide", "Mike Chapple & Darril Gibson", {"PDF": 9_000_000}),
         (498, "Neuromancer", "William Gibson", {"EPUB": 300_000}),
@@ -218,7 +217,7 @@ async def test_an_upload_the_library_never_shows_is_not_reported_as_added(pipeli
     monkeypatch.setattr(bs_main, "_upload_to_calibre", opds_guess)
     job = register(monkeypatch, title="Neuromancer", author="William Gibson")
 
-    await bs_main._process_download("j", MD5, "Neuromancer", "William Gibson", None)
+    await bs_main._process_download("j", MD5, "Neuromancer", "William Gibson")
 
     assert pipeline == [], "nothing is emailed when the book cannot be found"
     assert job["outcome"] == "failed"
@@ -275,7 +274,7 @@ async def test_the_files_own_title_finds_the_book_when_the_page_title_differs(pi
     title = "The Hobbit, or There and Back Again"
     register(monkeypatch, title=title, author="J.R.R. Tolkien")
 
-    await bs_main._process_download("j", MD5, title, "J.R.R. Tolkien", None)
+    await bs_main._process_download("j", MD5, title, "J.R.R. Tolkien")
 
     assert pipeline == [(520, ANCA)]
 
@@ -292,70 +291,3 @@ def test_a_note_after_a_line_starts_a_new_sentence(line, joined):
     assert bs_main._and_then(line, "") == line
 
 
-@pytest.mark.parametrize("kindle", [ANCA, None])
-async def test_a_book_stacks_already_fetched_is_found_in_the_library(monkeypatch, tmp_path, kindle):
-    """Stacks remembers the md5 and the OPDS check misses the book, but it is in
-    the library. It must be found there, not re-downloaded or failed as having
-    no route (which would also open a paid rescue)."""
-    posted = []
-
-    async def record(text):
-        posted.append(text)
-
-    monkeypatch.setattr(bs_main, "_post_slack", record)
-    monkeypatch.setattr(bs_main, "KINDLE_RECIPIENTS", {"anca": ANCA})
-    ingest = tmp_path / "ingest"
-    ingest.mkdir()
-    monkeypatch.setattr(bs_main, "CWA_INGEST_PATH", str(ingest))
-    monkeypatch.setattr(bs_main, "CWA_LIBRARY_PATH", str(make_library(tmp_path / "lib", [
-        (507, "Remember Me?", "Sophie Kinsella", {"EPUB": 400_000}),
-    ])))
-    monkeypatch.setattr(bs_main, "CALIBRE_ID_INTERVAL", 0)
-    monkeypatch.setattr(bs_main, "CALIBRE_ID_ATTEMPTS", 2)
-
-    async def _noop(*a, **k):
-        return None
-
-    monkeypatch.setattr(bs_main, "_ttl_cleanup_job", _noop)
-    monkeypatch.setattr(bs_main, "API_KEY", "k")
-    monkeypatch.setattr(bs_main, "CLAUDE_AGENT_URL", "http://agent.test")
-    monkeypatch.setattr(bs_main, "CLAUDE_AGENT_TOKEN", "t")
-    monkeypatch.setattr(bs_main, "_sources_down", _noop)
-    redownloads = []
-
-    async def no_direct(*a, **k):
-        return False
-
-    monkeypatch.setattr(bs_main, "_try_direct_download", no_direct)
-
-    class Annas:
-        async def download_via_stacks(self, md5):
-            return {"success": True, "message": "Already downloaded"}
-
-        async def stacks_force_redownload(self, md5):
-            redownloads.append(md5)
-            return {"success": False, "error": "stacks said no"}
-
-    monkeypatch.setattr(bs_main, "annas_scraper", Annas())
-
-    async def opds_miss(title, timeout=120):
-        return None
-
-    monkeypatch.setattr(bs_main, "_wait_for_calibre", opds_miss)
-    sends = []
-
-    async def send(book_id, title, email):
-        sends.append((book_id, email))
-
-    monkeypatch.setattr(bs_main, "_send_to_kindle", send)
-    md5 = "d7191a16e9bc05c7afcf0a0c53600089"
-    job = {"status": "queued", "title": "Remember Me?", "author": "Sophie Kinsella", "md5": md5,
-           "message": "", "kindle_email": kindle, "created_at": 0}
-    monkeypatch.setattr(bs_main, "_download_jobs", {"j": job})
-
-    await bs_main._process_download("j", md5, "Remember Me?", "Sophie Kinsella", None)
-
-    assert job["outcome"] == "done"
-    assert sends == ([(507, ANCA)] if kindle else [])
-    assert redownloads == [], "no second download of a book the library has"
-    assert "j" not in bs_main._rescues

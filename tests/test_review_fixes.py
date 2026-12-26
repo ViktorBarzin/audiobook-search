@@ -16,7 +16,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 import backend.main as bs_main
-from backend.annas import AnnasArchiveScraper
 from tests.fake_library import make_library
 
 ANCA = "ancaelena98_4RMJsy@kindle.com"
@@ -163,7 +162,7 @@ async def test_a_title_only_share_is_not_confirmed_against_another_author(princi
            "md5": MD5, "message": "", "kindle_email": ANCA}
     monkeypatch.setattr(bs_main, "_download_jobs", {"j": job})
 
-    await bs_main._process_download("j", MD5, "Principles", "Unknown Author", None)
+    await bs_main._process_download("j", MD5, "Principles", "Unknown Author")
 
     assert sends == [512]
 
@@ -185,7 +184,7 @@ async def test_a_file_with_no_title_anywhere_ignores_an_old_opds_hint(principles
            "md5": MD5, "message": "", "kindle_email": ANCA}
     monkeypatch.setattr(bs_main, "_download_jobs", {"j": job})
 
-    await bs_main._process_download("j", MD5, "Unknown", "Unknown Author", None)
+    await bs_main._process_download("j", MD5, "Unknown", "Unknown Author")
 
     assert sends == [], "book 250 predates the upload, so it is not the book fetched"
     assert job["outcome"] == "failed"
@@ -227,9 +226,8 @@ def client(monkeypatch, slack):
     monkeypatch.setattr(bs_main, "KINDLE_RECIPIENTS", {"anca": ANCA, "smoke": SMOKE})
     monkeypatch.setattr(bs_main, "_process_download", _noop)
     monkeypatch.setattr(bs_main, "_notify_slack", _noop)
-    monkeypatch.setattr(bs_main, "_detail_best_effort", _noop)
     monkeypatch.setattr(bs_main, "_ttl_cleanup_job", _noop)
-    monkeypatch.setattr(bs_main, "annas_scraper", AnnasArchiveScraper())
+    monkeypatch.setattr(bs_main, "libgen_scraper", object())
     monkeypatch.setattr(bs_main, "_download_jobs", {})
     return TestClient(bs_main.app)
 
@@ -306,6 +304,6 @@ async def test_the_email_carries_the_title_the_library_gave_a_bare_md5(tmp_path,
            "message": "", "kindle_email": ANCA}
     monkeypatch.setattr(bs_main, "_download_jobs", {"j": job})
 
-    await bs_main._process_download("j", MD5, "Unknown", "Unknown Author", None)
+    await bs_main._process_download("j", MD5, "Unknown", "Unknown Author")
 
     assert subjects == ["Neuromancer"]

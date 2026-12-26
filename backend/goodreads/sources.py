@@ -96,8 +96,7 @@ class MultiSource:
     """Ask several sources and merge what they offer.
 
     A source that is unreachable is skipped rather than allowed to fail the
-    search: Anna's Archive has been 403 behind DDoS-Guard from this network all
-    day, and libgen results must still get through. Only when *every* source is
+    search, so one source's outage cannot hide what another one has. Only when *every* source is
     unreachable is that reported as an outage — which keeps it distinguishable
     from "the book is not out there", the distinction that protects each book's
     single attempt.

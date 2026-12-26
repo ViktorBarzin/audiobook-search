@@ -7,7 +7,6 @@ These tests pin the retry behaviour and the post-job cleanup that prevents
 partial files from leaking into subsequent jobs.
 """
 
-import os
 import smtplib
 from unittest.mock import MagicMock
 
@@ -110,42 +109,3 @@ def test_smtp_retry_does_not_retry_on_non_retriable(monkeypatch):
     assert factory.calls["n"] == 1
 
 
-# ---- Cleanup of leftover ingest files ----
-
-
-def test_cleanup_removes_new_arrivals_outside_snapshot(ingest):
-    pre = {"orphan.epub"}
-    _write(ingest / "orphan.epub")
-    _write(ingest / "leftover.epub")
-    removed = bs_main._cleanup_unconsumed_ingest_files("job123", pre)
-    assert removed == ["leftover.epub"]
-    assert sorted(os.listdir(ingest)) == ["orphan.epub"]
-
-
-def test_cleanup_leaves_pre_existing_alone(ingest):
-    _write(ingest / "older.epub")
-    pre = {"older.epub"}
-    removed = bs_main._cleanup_unconsumed_ingest_files("job123", pre)
-    assert removed == []
-    assert sorted(os.listdir(ingest)) == ["older.epub"]
-
-
-def test_cleanup_ignores_non_ebook_files(ingest):
-    _write(ingest / "stray.txt", b"meta")
-    removed = bs_main._cleanup_unconsumed_ingest_files("job123", set())
-    assert removed == []
-    assert sorted(os.listdir(ingest)) == ["stray.txt"]
-
-
-def test_cleanup_handles_missing_dir(tmp_path, monkeypatch):
-    monkeypatch.setattr(bs_main, "CWA_INGEST_PATH", str(tmp_path / "missing"))
-    assert bs_main._cleanup_unconsumed_ingest_files("job", set()) == []
-
-
-def test_cleanup_removes_partial_mismatch_left_during_job(ingest):
-    pre = set()
-    _write(ingest / "real.epub")
-    _write(ingest / "leftover.MISMATCH.epub", b"too small")
-    removed = sorted(bs_main._cleanup_unconsumed_ingest_files("job", pre))
-    assert removed == ["leftover.MISMATCH.epub", "real.epub"]
-    assert os.listdir(ingest) == []

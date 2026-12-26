@@ -13,7 +13,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 import backend.main as bs_main
-from backend.annas import AnnasArchiveScraper
 from tests.fake_library import make_library
 
 
@@ -37,9 +36,8 @@ def client(monkeypatch, slack):
     monkeypatch.setattr(bs_main, "API_KEY", "test-key")
     monkeypatch.setattr(bs_main, "_process_download", _noop)
     monkeypatch.setattr(bs_main, "_notify_slack", _noop)
-    monkeypatch.setattr(bs_main, "_detail_best_effort", _noop)
     monkeypatch.setattr(bs_main, "_ttl_cleanup_job", _noop)
-    monkeypatch.setattr(bs_main, "annas_scraper", AnnasArchiveScraper())
+    monkeypatch.setattr(bs_main, "libgen_scraper", object())
     monkeypatch.setattr(bs_main, "_download_jobs", {})
     return TestClient(bs_main.app)
 
@@ -116,14 +114,13 @@ async def test_a_job_that_fails_posts_one_warning(monkeypatch, slack):
 
     monkeypatch.setattr(bs_main, "libgen_scraper", FailingLibgen())
     monkeypatch.setattr(bs_main, "_libgen_find_file", no_title_match)
-    monkeypatch.setattr(bs_main, "annas_scraper", None)
     monkeypatch.setattr(bs_main, "_ttl_cleanup_job", _noop)
     md5 = "cab14d02fedc672f7e51682b78e477a4"
     job = {"status": "queued", "title": "A Man Called Ove: A Novel", "author": "Fredrik Backman",
            "md5": md5, "message": "", "kindle_email": "reader@kindle.com"}
     monkeypatch.setattr(bs_main, "_download_jobs", {"j": job})
 
-    await bs_main._process_download("j", md5, "A Man Called Ove: A Novel", "Fredrik Backman", None)
+    await bs_main._process_download("j", md5, "A Man Called Ove: A Novel", "Fredrik Backman")
 
     assert job["status"] == "failed"
     assert len(slack) == 1
@@ -155,7 +152,7 @@ async def test_a_delivered_book_posts_one_success_line(monkeypatch, slack, tmp_p
            "md5": md5, "message": "", "kindle_email": "reader@kindle.com"}
     monkeypatch.setattr(bs_main, "_download_jobs", {"j": job})
 
-    await bs_main._process_download("j", md5, "Remember Me?", "Sophie Kinsella", None)
+    await bs_main._process_download("j", md5, "Remember Me?", "Sophie Kinsella")
 
     assert "sent to" in job["message"]
     assert len(slack) == 1

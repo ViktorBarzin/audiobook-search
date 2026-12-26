@@ -165,7 +165,7 @@ async def test_try_direct_download_recovers_an_aa_only_md5(monkeypatch):
 
     job = {}
     ok = await bs_main._try_direct_download(
-        "j-aa", job, AA_ONLY_MD5, "Obviously Awesome", "April Dunford", None,
+        job, AA_ONLY_MD5, "Obviously Awesome", "April Dunford",
     )
 
     assert ok is True

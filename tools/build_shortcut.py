@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Build the "Download to Calibre" iOS Shortcut as an unsigned .shortcut file.
 
-Why generated rather than hand-built: the flow needs the AA page TITLE, because
-Anna's Archive is human-only for us (DDoS-Guard 403s /md5/ for plain requests,
-for six real browser TLS handshakes via curl-impersonate, and for the cluster's
-headful Chrome). The phone can read AA, so the phone sends the title.
+Why generated rather than hand-built: the flow posts the page the phone has
+open in Safari (a libgen.li book page), and building that by hand in the
+Shortcuts editor is error-prone. The server reads the book's md5 off the page.
 
 Why UNSIGNED: from iOS 15 a .shortcut file is signed, and `shortcuts sign` is
 a macOS-only tool. There is no Mac here, so this file needs "Allow Untrusted
@@ -229,7 +228,7 @@ def show(attachment: dict) -> dict:
 
 
 def build(name: str = "Download to Calibre", deliver_to: str = "") -> dict:
-    """One shortcut for a shared Anna's Archive page and for a photo of a cover.
+    """One shortcut for a shared libgen book page and for a photo of a cover.
 
     Shared from Safari, it posts the rendered page, as it always has. Shared
     from Photos, it posts the photo as a JPEG. Run from the home screen with
@@ -254,8 +253,8 @@ def build(name: str = "Download to Calibre", deliver_to: str = "") -> dict:
         control("is.workflow.actions.conditional", by_kind, 0,
                 WFInput=variable_input(action_output(type_uuid, "Type")),
                 WFCondition=99, WFConditionalActionString=text_token(["Safari"])),
-        # The page is all the server needs: Anna's Archive names its own md5
-        # in every download link on it, and the title and author are there too.
+        # The page is all the server needs: a libgen book page names its own
+        # md5 in every download link on it.
         safari_property("Page Contents", page_uuid),
         post(action_output(page_uuid, "Page Contents"), page_reply, key_uuid, deliver_to),
         control("is.workflow.actions.conditional", by_kind, 1),

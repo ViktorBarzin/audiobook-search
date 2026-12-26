@@ -1,23 +1,14 @@
 """A title straight off the iOS share sheet has to be usable as-is.
 
-Anna's Archive is human-only for us (every automated route measured 2026-09-04:
-DDoS-Guard 403s /md5/ for curl, for a real Chrome TLS handshake via
-curl-impersonate, and for the cluster's headful browser). So the title cannot
-come from AA's page server-side. It comes from the phone, which can read AA.
+The share sheet hands over the page's <title>. On a libgen.li file page that is
+just "Library Genesis", and other pages can carry the site's name after the
+book's. The server strips the site name rather than asking anyone to do string
+surgery in Shortcuts.
 
-AA's own page template is:
-
-    <title>{% if self.title() %}{% block title %}{% endblock %} - {% endif %}
-    {{ gettext('layout.index.title') }}</title>
-
-so the share sheet hands over "Obviously Awesome - Anna's Archive". The server
-strips the site suffix rather than asking anyone to do string surgery in
-Shortcuts.
-
-The page carries no author, so matching has to work from a title alone. That is
-only safe when the title matches EXACTLY and every candidate offering it agrees
-on one author, which is what keeps this from repeating the wrong-book bug where
-a CISSP study guide got shelved as Neuromancer.
+A shared page carries no author, so matching has to work from a title alone.
+That is only safe when the title matches EXACTLY and every candidate offering it
+agrees on one author, which is what keeps this from repeating the wrong-book bug
+where a CISSP study guide got shelved as Neuromancer.
 """
 
 import hashlib
@@ -54,19 +45,19 @@ def cand(md5, title, author, ext="epub", size=2_000_000):
                      language="English", size_bytes=size, source="libgen")
 
 
-# --- stripping AA's site suffix -------------------------------------------
+# --- stripping the site's name -------------------------------------------
 
 
 @pytest.mark.parametrize("shared,expected", [
-    ("Obviously Awesome - Anna's Archive", "Obviously Awesome"),
-    ("Obviously Awesome - Anna’s Archive", "Obviously Awesome"),
-    ("Dune 🔍 - Anna's Archive", "Dune"),
-    ("Neuromancer - Annas Archive", "Neuromancer"),
+    ("Library Genesis", ""),
+    ("library genesis ", ""),
+    ("Obviously Awesome - Library Genesis", "Obviously Awesome"),
+    ("Obviously Awesome | LibGen", "Obviously Awesome"),
     ("Obviously Awesome", "Obviously Awesome"),
-    ("  Padded Title - Anna's Archive  ", "Padded Title"),
-    # A hyphenated title must survive: only the AA suffix goes.
-    ("Cost-Benefit Analysis - Anna's Archive", "Cost-Benefit Analysis"),
-    ("Anna's Archive", ""),
+    ("  Padded Title - Library Genesis  ", "Padded Title"),
+    # A hyphenated title must survive: only the site's name goes.
+    ("Cost-Benefit Analysis - Library Genesis", "Cost-Benefit Analysis"),
+    ("Cost-Benefit Analysis", "Cost-Benefit Analysis"),
     ("", ""),
     (None, ""),
 ])
@@ -129,24 +120,24 @@ async def test_an_author_when_supplied_still_takes_the_matcher_path(monkeypatch)
     assert data == EBOOK
 
 
-async def test_the_aa_suffix_is_stripped_before_searching(monkeypatch):
+async def test_the_site_name_is_stripped_before_searching(monkeypatch):
     """The raw share-sheet string must not reach libgen's search box."""
     import backend.main as bs_main
     fake = FakeLibGen([cand(EBOOK_MD5, "Obviously Awesome", "April Dunford")])
     monkeypatch.setattr(bs_main, "libgen_scraper", fake)
 
-    await bs_main._libgen_by_title("Obviously Awesome - Anna's Archive", "")
+    await bs_main._libgen_by_title("Obviously Awesome - Library Genesis", "")
 
     assert fake.queries == ["Obviously Awesome"]
 
 
 async def test_a_bare_site_title_is_not_searched_for(monkeypatch):
-    """Sharing from AA's homepage yields just 'Anna's Archive'."""
+    """Sharing a libgen.li file page yields just 'Library Genesis'."""
     import backend.main as bs_main
     fake = FakeLibGen([])
     monkeypatch.setattr(bs_main, "libgen_scraper", fake)
 
-    data, _ = await bs_main._libgen_by_title("Anna's Archive", "")
+    data, _ = await bs_main._libgen_by_title("Library Genesis", "")
 
     assert data is None
     assert fake.queries == []
