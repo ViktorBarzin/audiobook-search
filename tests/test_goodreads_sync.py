@@ -413,3 +413,50 @@ async def test_an_unavailable_fallback_leaves_the_primary_result_alone():
         await sync.process([item])
 
     assert sync.store.outcome("73") == Outcome.NOT_FOUND
+
+
+# --------------------------------------------------------------------------- #
+# libgen down: a confident fallback match still downloads                      #
+#                                                                              #
+# libgen.li refused every connection on 2026-12-26, so every book was deferred #
+# without OceanofPDF ever being asked, although it had them.                  #
+# --------------------------------------------------------------------------- #
+
+class DownSource(FakeSource):
+    async def search_by_isbn(self, isbn):
+        from backend.goodreads.sources import SourceUnavailable
+        raise SourceUnavailable("libgen unreachable")
+
+    async def search_candidates(self, query):
+        from backend.goodreads.sources import SourceUnavailable
+        raise SourceUnavailable("libgen unreachable")
+
+
+async def test_a_libgen_outage_falls_through_to_a_confident_fallback_match():
+    store = MemorySeenStore()
+    store.mark_seeded(["0"])
+    item = shelf_item("81", title="Piranesi", author="Susanna Clarke", isbn=None)
+    fallback = FakeSource([candidate(title="Piranesi", author="Susanna Clarke", md5="f" * 32)])
+
+    sync = GoodreadsSync(source=DownSource(), ingest=(ingest := FakeIngest()), store=store,
+                         notify=FakeNotifier(), downloads_enabled=True,
+                         fallback_source=fallback)
+    await sync.process([item])
+
+    assert ingest.calls == ["f" * 32]
+    assert sync.store.outcome("81") == Outcome.DOWNLOADED
+
+
+async def test_a_libgen_outage_without_a_fallback_match_still_waits_for_libgen():
+    store = MemorySeenStore()
+    store.mark_seeded(["0"])
+    item = shelf_item("82", title="Piranesi", author="Susanna Clarke", isbn=None)
+
+    sync = GoodreadsSync(source=DownSource(), ingest=(ingest := FakeIngest()), store=store,
+                         notify=(notifier := FakeNotifier()), downloads_enabled=True,
+                         fallback_source=FakeSource([]))
+    await sync.process([item])
+
+    assert ingest.calls == []
+    assert sync.store.outcome("82") == Outcome.PENDING, "deferred, not recorded as a miss"
+    assert notifier.messages == []

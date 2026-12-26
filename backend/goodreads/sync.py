@@ -252,8 +252,24 @@ class GoodreadsSync:
         ]))
 
     async def _process_one(self, item: ShelfItem, result: CycleResult) -> None:
-        candidates, isbn_md5s, empty = await self._gather_candidates(item)
-        match = select_candidate(item, candidates, isbn_matched_md5s=isbn_md5s)
+        try:
+            candidates, isbn_md5s, empty = await self._gather_candidates(item)
+        except SourceUnavailable:
+            # libgen.li went fully down on 2026-12-26. A confident match on the
+            # fallback is still that book, so take it; anything less waits for
+            # libgen, because a fallback miss says nothing about libgen.
+            if not self.fallback_source:
+                raise
+            candidates, isbn_md5s, _ = await self._gather_candidates(
+                item, source=self.fallback_source, required=False,
+            )
+            match = select_candidate(item, candidates, isbn_matched_md5s=isbn_md5s)
+            if match.candidate is None:
+                raise
+            logger.info("libgen unreachable; %r matched on the fallback", item.title)
+            empty = False
+        else:
+            match = select_candidate(item, candidates, isbn_matched_md5s=isbn_md5s)
 
         if match.candidate is None and self.fallback_source and not is_placeholder(item.title):
             extra, extra_isbn, _ = await self._gather_candidates(
