@@ -31,10 +31,9 @@ from backend.goodreads.sources import SourceUnavailable
 
 logger = logging.getLogger(__name__)
 
-# A pinned id, not the "sonnet" alias: since 2026-12-21 the alias resolves to
-# claude-sonnet-5-6, which the cluster's agent pool does not serve yet, so
-# every check failed with a 503. Go back to the alias once the pool serves 5.6.
-MODEL = "claude-sonnet-4-6"
+# The alias: claude-agent-service points it at the newest Sonnet the agent pool
+# answers for, so this follows new releases without a pin.
+MODEL = "sonnet"
 # The service queues requests behind other agents' work, so allow for a wait.
 TIMEOUT_SECONDS = 300
 # Enough for a title page, a copyright page and the start of chapter one.

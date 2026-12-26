@@ -120,7 +120,7 @@ async def test_the_reader_sends_the_photo_with_no_tools():
     assert sent["auth"] == "Bearer token"
     body = sent["body"]
     assert body["no_tools"] is True
-    assert body["model"] == "claude-sonnet-4-6"
+    assert body["model"] == "sonnet"
     parts = body["messages"][-1]["content"]
     image = next(p for p in parts if p["type"] == "image_url")
     assert image["image_url"]["url"] == "data:image/jpeg;base64," + base64.b64encode(b"\xff\xd8jpeg-bytes").decode()
