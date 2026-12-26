@@ -1,39 +1,53 @@
-"""Feed-reader tests.
+"""Shelf-reader tests, against the public bookshelf widget.
 
-The wrong-shelf case is the important one: Goodreads answers an invalid shelf
-slug with HTTP 200 serving the *read* shelf instead of an error, so without the
-title assertion a typo would look like 526 brand-new additions to download.
+Goodreads retired shelf RSS on 2026-10-28, so the shelf is read from the
+widget. The wrong-shelf case is the important one: the widget answers an
+unknown slug with HTTP 200 and another shelf, so without the header check a
+typo would look like a page of brand-new additions to download.
 """
+
+import html
 
 import httpx
 import pytest
 
-from backend.goodreads.feed import FeedError, FeedStatus, fetch_shelf
+from backend.goodreads.feed import FeedError, FeedStatus, fetch_all, fetch_shelf
 
-# Mirrors the real feed: Goodreads inserts an xhtml:meta element between
-# <channel> and <title>, so the two are not adjacent.
-FEED_TEMPLATE = """<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
-<channel>
-    <xhtml:meta xmlns:xhtml="http://www.w3.org/1999/xhtml" name="robots" content="noindex" />
-<title>{channel_title}</title>
-{items}
-</channel>
-</rss>"""
+# Mirrors the real response: HTML inside a JavaScript string, so quotes and
+# slashes arrive backslash-escaped, and the book id is only in the cover link.
+WIDGET_TEMPLATE = (
+    "  var widget_code = '  <div class=\\\"gr_custom_container_1\\\">\\n"
+    "    <h2 class=\\\"gr_custom_header_1\\\">\\n"
+    "    <a style=\\\"text-decoration: none;\\\" rel=\\\"nofollow\\\" "
+    "href=\\\"https://www.goodreads.com/review/list/1-reader?shelf={shelf}&amp;utm_medium=api\\\">"
+    "Reader&#39;s bookshelf: {shelf}<\\/a>\\n    <\\/h2>\\n{books}  <\\/div>\\n';\n"
+)
 
-ITEM = """<item>
-  <title>{title}</title>
-  <book_id>{book_id}</book_id>
-  <author_name>{author}</author_name>
-  <isbn>{isbn}</isbn>
-  <user_date_added>{added}</user_date_added>
-</item>"""
+BOOK = (
+    "      <div class=\\\"gr_custom_each_container_1\\\">\\n"
+    "          <div class=\\\"gr_custom_book_container_1\\\">\\n"
+    "            <a title=\\\"{title}\\\" rel=\\\"nofollow\\\" "
+    "href=\\\"https://www.goodreads.com/review/show/9999?utm_medium=api\\\">"
+    "<img alt=\\\"{title}\\\" border=\\\"0\\\" "
+    "src=\\\"https://i.gr-assets.com/images/S/compressed.photo.goodreads.com/books/1390148451l/{book_id}._SY75_.jpg\\\" /><\\/a>\\n"
+    "          <\\/div>\\n"
+    "          <div class=\\\"gr_custom_title_1\\\">\\n"
+    "            <a rel=\\\"nofollow\\\" href=\\\"https://www.goodreads.com/review/show/9999\\\">{title}<\\/a>\\n"
+    "          <\\/div>\\n"
+    "          <div class=\\\"gr_custom_author_1\\\">\\n"
+    "            by <a rel=\\\"nofollow\\\" href=\\\"https://www.goodreads.com/author/show/1.X\\\">{author}<\\/a>\\n"
+    "          <\\/div>\\n"
+    "      <\\/div>\\n"
+)
 
 
-def build_feed(items, channel_title="Anca E.'s bookshelf: to-read"):
-    return FEED_TEMPLATE.format(
-        channel_title=channel_title,
-        items="\n".join(ITEM.format(**i) for i in items),
+def build_widget(books, shelf="to-read"):
+    return WIDGET_TEMPLATE.format(
+        shelf=shelf,
+        books="".join(
+            BOOK.format(title=html.escape(b["title"]), book_id=b["book_id"], author=b["author"])
+            for b in books
+        ),
     )
 
 
@@ -41,43 +55,39 @@ def make_client(handler):
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
-ONE_ITEM = [{
-    "title": "Strange Houses (Strange Houses, #1)",
+ONE_BOOK = [{
+    "title": 'Strange Houses (Strange Houses, #1) & the "Other" One',
     "book_id": "218671839",
     "author": "Uketsu",
-    "isbn": "006343315X",
-    "added": "Sat, 15 Aug 2026 10:19:09 -0700",
 }]
 
 
-async def test_parses_items():
+async def test_parses_books():
     def handler(request):
-        return httpx.Response(200, text=build_feed(ONE_ITEM), headers={"ETag": 'W/"abc"'})
+        return httpx.Response(200, text=build_widget(ONE_BOOK), headers={"ETag": 'W/"abc"'})
 
     async with make_client(handler) as client:
         result = await fetch_shelf(client, "33074940", "to-read")
 
     assert result.status is FeedStatus.OK
     assert result.etag == 'W/"abc"'
-    assert len(result.items) == 1
-    item = result.items[0]
+    [item] = result.items
     assert item.book_id == "218671839"
-    assert item.title == "Strange Houses (Strange Houses, #1)"
+    assert item.title == 'Strange Houses (Strange Houses, #1) & the "Other" One'
     assert item.author == "Uketsu"
-    assert item.isbn == "006343315X"
-    assert item.added_at.year == 2026
+    assert item.isbn is None
 
 
-async def test_missing_isbn_becomes_none():
-    items = [dict(ONE_ITEM[0], isbn="")]
+async def test_keeps_shelf_order_newest_first():
+    books = [dict(ONE_BOOK[0], book_id=str(i), title=f"Book {i}") for i in (3, 2, 1)]
 
     def handler(request):
-        return httpx.Response(200, text=build_feed(items))
+        return httpx.Response(200, text=build_widget(books))
 
     async with make_client(handler) as client:
         result = await fetch_shelf(client, "33074940", "to-read")
 
-    assert result.items[0].isbn is None
+    assert [i.book_id for i in result.items] == ["3", "2", "1"]
 
 
 async def test_not_modified_short_circuits():
@@ -96,78 +106,57 @@ async def test_not_modified_short_circuits():
 
 
 async def test_wrong_shelf_is_rejected():
-    """An invalid slug serves the read shelf, titled with a trailing space."""
+    """An unknown slug comes back as another shelf, which must not pass."""
     def handler(request):
-        return httpx.Response(200, text=build_feed(ONE_ITEM, "Anca E.'s bookshelf: read "))
+        return httpx.Response(200, text=build_widget(ONE_BOOK, shelf="read"))
 
     async with make_client(handler) as client:
         with pytest.raises(FeedError, match="unexpected shelf"):
             await fetch_shelf(client, "33074940", "to-read")
 
 
-async def test_requests_newest_first():
+async def test_a_page_without_a_shelf_header_is_rejected():
+    def handler(request):
+        return httpx.Response(200, text="<html>Sign in</html>")
+
+    async with make_client(handler) as client:
+        with pytest.raises(FeedError, match="no shelf header"):
+            await fetch_shelf(client, "33074940", "to-read")
+
+
+async def test_requests_newest_hundred_first():
     seen = {}
 
     def handler(request):
         seen["url"] = str(request.url)
-        return httpx.Response(200, text=build_feed(ONE_ITEM))
+        return httpx.Response(200, text=build_widget(ONE_BOOK))
 
     async with make_client(handler) as client:
         await fetch_shelf(client, "33074940", "to-read")
 
+    assert "/review/custom_widget/33074940" in seen["url"]
     assert "sort=date_added" in seen["url"]
     assert "order=d" in seen["url"]
     assert "shelf=to-read" in seen["url"]
+    assert "num_books=100" in seen["url"]
 
 
 async def test_http_error_raises_feed_error():
     def handler(request):
-        return httpx.Response(503)
+        return httpx.Response(404)
 
     async with make_client(handler) as client:
-        with pytest.raises(FeedError):
+        with pytest.raises(FeedError, match="HTTP 404"):
             await fetch_shelf(client, "33074940", "to-read")
 
 
-# --------------------------------------------------------------------------- #
-# Seeding needs the whole shelf, not just the newest page                      #
-#                                                                              #
-# Her to-read shelf holds 576 books and a page returns 100. The first run must  #
-# record every one of them as already-handled, or the older tail would look     #
-# new the moment anything reshuffles it.                                       #
-# --------------------------------------------------------------------------- #
-
-async def test_fetch_all_pages_walks_until_a_short_page():
-    from backend.goodreads.feed import fetch_all
-
-    pages = {
-        "1": [dict(ONE_ITEM[0], book_id=str(i)) for i in range(100)],
-        "2": [dict(ONE_ITEM[0], book_id=str(100 + i)) for i in range(100)],
-        "3": [dict(ONE_ITEM[0], book_id=str(200 + i)) for i in range(37)],
-    }
-    seen_pages = []
+async def test_fetch_all_returns_the_widget_books():
+    books = [dict(ONE_BOOK[0], book_id=str(i)) for i in range(100)]
 
     def handler(request):
-        page = request.url.params.get("page", "1")
-        seen_pages.append(page)
-        return httpx.Response(200, text=build_feed(pages[page]))
+        return httpx.Response(200, text=build_widget(books))
 
     async with make_client(handler) as client:
         items = await fetch_all(client, "33074940", "to-read")
 
-    assert len(items) == 237
-    assert seen_pages == ["1", "2", "3"], "stops at the first short page"
-    assert len({i.book_id for i in items}) == 237
-
-
-async def test_fetch_all_stops_on_an_empty_page():
-    def handler(request):
-        page = request.url.params.get("page", "1")
-        return httpx.Response(200, text=build_feed(ONE_ITEM if page == "1" else []))
-
-    from backend.goodreads.feed import fetch_all
-
-    async with make_client(handler) as client:
-        items = await fetch_all(client, "33074940", "to-read")
-
-    assert len(items) == 1
+    assert len({i.book_id for i in items}) == 100

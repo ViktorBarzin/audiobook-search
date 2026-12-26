@@ -10,7 +10,6 @@ from datetime import datetime, timezone
 
 import pytest
 
-from backend.goodreads.feed import parse_items
 from backend.goodreads.matcher import Candidate, ShelfItem, rank_candidates, select_candidate
 from backend.goodreads.sources import rows_to_candidates
 from backend.libgen import LibGenScraper
@@ -202,28 +201,3 @@ def test_ranking_lists_every_confident_candidate_best_first():
         (bigger.md5, "title_author"),
         (epub.md5, "title_author"),
     ]
-
-
-# --------------------------------------------------------------------------- #
-# The feed carries what the Claude check compares against                      #
-# --------------------------------------------------------------------------- #
-
-FEED_ITEM = """
-<item>
-  <title>Romanov</title>
-  <book_id>40024133</book_id>
-  <author_name>Nadine Brandes</author_name>
-  <isbn>0785217240</isbn>
-  <user_date_added><![CDATA[Thu, 18 Sep 2026 07:12:00 -0700]]></user_date_added>
-  <book_published>2019</book_published>
-  <book_description><![CDATA[The history books say I died. <br/>They don't know the half of it.]]></book_description>
-</item>
-"""
-
-
-def test_a_feed_item_keeps_its_description_and_publication_year():
-    [parsed] = parse_items(FEED_ITEM)
-
-    assert parsed.published == "2019"
-    assert "The history books say I died." in parsed.description
-    assert "<br" not in parsed.description

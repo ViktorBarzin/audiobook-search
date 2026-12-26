@@ -77,7 +77,7 @@ async def run_gate(item, candidates, isbn_md5s, source, verifier) -> dict:
 async def replay(user_id: str, shelf: str, limit: int, as_json: bool,
                  verify: bool = False) -> int:
     async with httpx.AsyncClient(follow_redirects=True) as client:
-        feed = await fetch_shelf(client, user_id, shelf, per_page=100)
+        feed = await fetch_shelf(client, user_id, shelf)
 
     items = feed.items[:limit]
     source = LibGenScraper()
