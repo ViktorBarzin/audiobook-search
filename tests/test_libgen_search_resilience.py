@@ -2,22 +2,18 @@
 
 Measured live on 2026-08-16: `LibGenScraper.search("dune")` returned 25 results
 seven times out of eight, and an empty list the eighth. libgen.li itself was
-healthy throughout — root page 0.4-0.9s, search endpoint 0.74-2.53s, well inside
-the 15s client timeout — so this is a connection-level blip, not a slow or
-blocked mirror.
+healthy throughout, so this is a connection-level blip, not a slow or blocked
+mirror. A dropped connection is therefore retried, and the log names the
+exception type, because these httpx errors stringify to "".
 
-Two things turned that ~12% blip into a silent, total failure:
-
-  * `_search_li` catches every exception and returns [], and `search` returns
-    that straight to the caller. One dropped connection = zero results, with no
-    retry and no attempt at the next mirror (libgen.vg answers in 2-4s).
-  * the log line is `f"LibGen search failed: {e}"`, and these httpx
-    connection errors stringify to "", so the operator sees
-    `LibGen search failed:` and cannot tell what broke.
-
-That is easy to misread from the outside as "my IP is blocked" — it looks
-identical from the user's seat, and it sent us looking at VPN egress first.
-These tests pin the retry, the mirror fall-through, and the diagnosable log.
+Measured from the cluster on 2026-12-26: the web search for "piranesi" returned
+no libgen rows while libgen.li had 25. The scraper checked each mirror's home
+page with a 5 s timeout before searching; libgen.li's home page missed it under
+load, and every other mirror in the list was dead, so it logged "No LibGen
+mirrors available" and never searched. libgen.li searches mostly answer in under
+a second but one took 39 s, so the search now goes straight to libgen.li with a
+45 s timeout, and an outage raises SourceUnavailable instead of looking like
+"no such book".
 """
 
 import logging
@@ -25,6 +21,8 @@ import logging
 import httpx
 import pytest
 
+from backend.goodreads.sources import SourceUnavailable
+from backend import libgen
 from backend.libgen import LibGenScraper
 
 # Mirrors the live libgen.li table shape verified 2026-08-16: class
@@ -44,24 +42,15 @@ EMPTY_HTML = f'<html><body><table class="table table-striped">{HEADER}</table></
 SEARCH_PATH = "/index.php"
 
 
-def _scraper(search_handler, mirror="https://libgen.li"):
-    """Build a scraper whose HEALTH CHECKS always pass.
+@pytest.fixture(autouse=True)
+def no_backoff(monkeypatch):
+    monkeypatch.setattr(libgen, "RETRY_BACKOFF_SECONDS", 0)
 
-    `_get_mirror()` issues its own GETs against each mirror root. If those share
-    the handler under test they silently absorb the injected failures and every
-    assertion below passes for the wrong reason — which is exactly what happened
-    on the first run of this file. Only requests to SEARCH_PATH reach the
-    handler; everything else is a healthy 200.
-    """
-    def route(request):
-        if request.url.path != SEARCH_PATH:
-            return httpx.Response(200, text="<html>ok</html>")
-        return search_handler(request)
 
+def _scraper(handler):
     s = LibGenScraper()
-    s.client = httpx.AsyncClient(transport=httpx.MockTransport(route),
+    s.client = httpx.AsyncClient(transport=httpx.MockTransport(handler),
                                  follow_redirects=True)
-    s._working_mirror = mirror
     return s
 
 
@@ -99,41 +88,78 @@ async def test_search_retries_a_transient_failure():
 
 @pytest.mark.asyncio
 async def test_search_gives_up_after_bounded_retries():
-    """Retries must be bounded — a dead mirror cannot hang the request forever."""
+    """Retries must be bounded, and running out of them is an outage."""
     calls = {"n": 0}
 
     def handler(request):
         calls["n"] += 1
         raise _Blip()
 
-    results = await _scraper(handler).search("dune")
+    with pytest.raises(SourceUnavailable):
+        await _scraper(handler).search("dune")
 
-    assert results == []
-    assert calls["n"] <= 12, f"unbounded retry loop: {calls['n']} attempts"
+    assert calls["n"] <= 3, f"unbounded retry loop: {calls['n']} attempts"
 
 
-# --- mirror fall-through --------------------------------------------------
+# --- no home-page gate ---------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_search_falls_through_to_the_next_mirror():
-    """If the chosen mirror keeps failing, try another one before giving up.
-
-    libgen.vg answered in 2-4s while .li was blipping, so the fallback is real
-    capacity rather than a theoretical one.
-    """
-    seen = []
+async def test_a_slow_home_page_does_not_stop_the_search():
+    """The live failure of 2026-12-26: the home page timed out, the search did not."""
+    paths = []
 
     def handler(request):
-        host = request.url.host
-        seen.append(host)
-        if host == "libgen.li":
-            raise _Blip()
+        paths.append(request.url.path)
+        if request.url.path != SEARCH_PATH:
+            raise httpx.ReadTimeout("home page too slow")
         return httpx.Response(200, text=RESULTS_HTML)
 
-    results = await _scraper(handler).search("dune")
+    results = await _scraper(handler).search("piranesi")
 
-    assert len(results) == 1, "should have fallen through to a working mirror"
-    assert any(h != "libgen.li" for h in seen), f"never tried another mirror: {seen}"
+    assert len(results) == 1, "the search itself answered, so its rows must come back"
+    assert set(paths) == {SEARCH_PATH}, f"nothing but the search should be asked: {paths}"
+
+
+@pytest.mark.asyncio
+async def test_the_search_goes_to_libgen_li():
+    hosts = []
+
+    def handler(request):
+        hosts.append(request.url.host)
+        return httpx.Response(200, text=RESULTS_HTML)
+
+    await _scraper(handler).search("dune")
+
+    assert hosts == ["libgen.li"]
+
+
+# --- an outage is not an empty answer --------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["search", "search_candidates"])
+async def test_a_search_that_times_out_raises_source_unavailable(method):
+    """A timeout must not read as "no such book": the pipeline would spend the
+    book's one attempt on it."""
+    def handler(request):
+        raise httpx.ReadTimeout("libgen is slow")
+
+    with pytest.raises(SourceUnavailable):
+        await getattr(_scraper(handler), method)("piranesi")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["search", "search_candidates"])
+async def test_a_server_error_raises_source_unavailable(method):
+    def handler(request):
+        return httpx.Response(503, text="overloaded")
+
+    with pytest.raises(SourceUnavailable):
+        await getattr(_scraper(handler), method)("piranesi")
+
+
+def test_the_search_waits_long_enough_for_a_slow_libgen():
+    """One search took 39 s on 2026-12-26 while others answered in under 1 s."""
+    assert LibGenScraper.SEARCH_TIMEOUT >= 40
 
 
 # --- an empty result set is not a failure ---------------------------------
@@ -162,7 +188,8 @@ async def test_failure_log_names_the_exception_type(caplog):
         raise _Blip()
 
     with caplog.at_level(logging.WARNING, logger="backend.libgen"):
-        await _scraper(handler).search("dune")
+        with pytest.raises(SourceUnavailable):
+            await _scraper(handler).search("dune")
 
     logged = " ".join(r.getMessage() for r in caplog.records)
     assert "ReadError" in logged or "_Blip" in logged, (

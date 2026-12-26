@@ -18,7 +18,6 @@ def build_scraper(handler):
     scraper = LibGenScraper()
     scraper.client = httpx.AsyncClient(transport=httpx.MockTransport(handler),
                                        follow_redirects=True)
-    scraper._working_mirror = "https://libgen.li"
     return scraper
 
 

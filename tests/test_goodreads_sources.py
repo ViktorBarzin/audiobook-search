@@ -87,7 +87,6 @@ async def test_search_by_isbn_queries_isbn13_against_the_file_index():
 
     scraper = LibGenScraper()
     scraper.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    scraper._working_mirror = "https://libgen.li"
 
     results = await scraper.search_by_isbn("006343315X")
 
@@ -102,7 +101,6 @@ async def test_search_by_isbn_skips_unusable_isbn():
     scraper.client = httpx.AsyncClient(
         transport=httpx.MockTransport(lambda r: httpx.Response(500))
     )
-    scraper._working_mirror = "https://libgen.li"
 
     assert await scraper.search_by_isbn("nope") == []
     await scraper.close()

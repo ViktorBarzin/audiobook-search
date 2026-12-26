@@ -48,7 +48,6 @@ class RecordingClient:
 async def test_the_text_search_asks_for_fiction_and_non_fiction():
     scraper = LibGenScraper()
     scraper.client = RecordingClient()
-    scraper._working_mirror = "https://libgen.li"
 
     await scraper.search_candidates("the sword of kaigen wang")
 
@@ -62,7 +61,7 @@ async def test_the_web_ui_search_asks_for_fiction_too():
     scraper = LibGenScraper()
     scraper.client = RecordingClient()
 
-    await scraper._search_li("the sword of kaigen", "https://libgen.li")
+    await scraper.search("the sword of kaigen")
 
     topics = scraper.client.params[0]["topics[]"]
     assert sorted(topics) == ["f", "l"]

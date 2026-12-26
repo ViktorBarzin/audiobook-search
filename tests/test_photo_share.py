@@ -98,8 +98,8 @@ class Libgen:
         self.downloads.append(md5)
         return EPUB, f"{md5}.epub"
 
-    async def _get_mirror(self):
-        return "https://libgen.li"
+    async def reachable(self):
+        return True
 
 
 def add_book(library, book_id, title, author):

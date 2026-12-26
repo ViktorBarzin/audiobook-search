@@ -1949,7 +1949,7 @@ async def _sources_down() -> str | None:
     """Which of libgen and Calibre is not answering. Neither outage is anything
     an agent can fix, so it is checked before anything is paid for."""
     try:
-        if not libgen_scraper or not await libgen_scraper._get_mirror():
+        if not libgen_scraper or not await libgen_scraper.reachable():
             return "libgen is down"
     except Exception:
         return "libgen is down"
