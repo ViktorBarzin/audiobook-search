@@ -24,7 +24,6 @@ import httpx
 from urllib.parse import unquote
 
 from backend.scraper import AudioBookBayScraper
-from backend.mam import MAMScraper
 from backend.libgen import LibGenScraper
 from backend.openlib import OpenLibraryScraper
 from backend.goodreads.matcher import (
@@ -64,8 +63,6 @@ QBITTORRENT_USER = os.getenv("QBITTORRENT_USER", "admin")
 QBITTORRENT_PASS = os.getenv("QBITTORRENT_PASS", "")
 AUDIOBOOKSHELF_URL = os.getenv("AUDIOBOOKSHELF_URL", "http://audiobookshelf.audiobookshelf.svc.cluster.local")
 AUDIOBOOKSHELF_TOKEN = os.getenv("AUDIOBOOKSHELF_TOKEN", "")
-MAM_EMAIL = os.getenv("MAM_EMAIL", "")
-MAM_PASSWORD = os.getenv("MAM_PASSWORD", "")
 CWA_INGEST_PATH = os.getenv("CWA_INGEST_PATH", "/cwa-book-ingest")
 CWA_LIBRARY_PATH = os.getenv("CWA_LIBRARY_PATH", "/calibre-library")
 CWA_UID = int(os.getenv("CWA_UID", "1000"))
@@ -732,7 +729,6 @@ class DownloadRequest(BaseModel):
 
 # Global scraper instances
 scraper: AudioBookBayScraper | None = None
-mam_scraper: MAMScraper | None = None
 libgen_scraper: LibGenScraper | None = None
 openlib_scraper: OpenLibraryScraper | None = None
 
@@ -740,15 +736,10 @@ openlib_scraper: OpenLibraryScraper | None = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialize and cleanup scrapers."""
-    global scraper, mam_scraper, libgen_scraper, openlib_scraper
+    global scraper, libgen_scraper, openlib_scraper
     scraper = AudioBookBayScraper()
     libgen_scraper = LibGenScraper()
     openlib_scraper = OpenLibraryScraper()
-    from backend.mam import current_mam_id
-    mam_id = current_mam_id()
-    if mam_id or (MAM_EMAIL and MAM_PASSWORD):
-        mam_scraper = MAMScraper(MAM_EMAIL, MAM_PASSWORD)
-        logger.info(f"MAM scraper initialized (mam_id={'set' if mam_id else 'not set'})")
     sync_task = asyncio.create_task(_periodic_sync())
     perm_task = asyncio.create_task(_periodic_fix_ingest_permissions())
     lib_perm_task = asyncio.create_task(_periodic_fix_library_permissions())
@@ -767,8 +758,6 @@ async def lifespan(app: FastAPI):
     lib_perm_task.cancel()
     if scraper:
         await scraper.close()
-    if mam_scraper:
-        await mam_scraper.close()
     if libgen_scraper:
         await libgen_scraper.close()
     if openlib_scraper:
@@ -3365,38 +3354,11 @@ async def cover_proxy(url: str = Query(..., description="Cover image URL to prox
         raise HTTPException(status_code=502, detail="Failed to fetch cover")
 
 
-@app.get("/mam-status")
-async def mam_status():
-    """Check MAM authentication status."""
-    from backend.mam import current_mam_id, SEEDBOX_URL
-    mam_id = current_mam_id()
-    result = {"mam_id_configured": bool(mam_id), "authenticated": False, "ip": None}
-    if not mam_id:
-        result["instructions"] = (
-            "MAM_ID env var not set. Go to MAM → Preferences → Security → "
-            "create an ASN-locked session with 'allow dynamic seedbox IP' enabled. "
-            "Store the mam_id value in Vault at secret/servarr key 'mam_id'."
-        )
-        return result
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.get(SEEDBOX_URL, cookies={"mam_id": mam_id})
-            data = r.json()
-            result["ip"] = data.get("ip")
-            result["authenticated"] = data.get("Success", False)
-            result["msg"] = data.get("msg", "")
-    except Exception as e:
-        result["error"] = str(e)
-    return result
-
-
 @app.get("/sources")
 async def get_sources():
     """Get status of all configured search sources."""
-    from backend.mam import current_mam_id
     sources = {
         "abb": {"name": "AudioBookBay", "type": "audiobook", "available": scraper is not None},
-        "mam": {"name": "MyAnonamouse", "type": "both", "available": mam_scraper is not None and bool(current_mam_id())},
         "libgen": {"name": "Library Genesis", "type": "ebook", "available": libgen_scraper is not None},
         "openlib": {"name": "Open Library", "type": "ebook", "available": openlib_scraper is not None},
     }
@@ -3477,8 +3439,6 @@ async def search_books(
     # Audiobook sources
     if content_type in ("all", "audiobook"):
         tasks.append(("abb", scraper.search(q)))
-        if mam_scraper:
-            tasks.append(("mam", mam_scraper.search(q)))
 
     # Ebook sources
     if content_type in ("all", "ebook"):
@@ -3486,9 +3446,6 @@ async def search_books(
             tasks.append(("libgen", libgen_scraper.search(q)))
         if openlib_scraper:
             tasks.append(("openlib", openlib_scraper.search(q)))
-        # MAM also has ebooks — if searching "all" it's already included above
-        if content_type == "ebook" and mam_scraper:
-            tasks.append(("mam", mam_scraper.search(q)))
 
     # Run all searches in parallel
     coros = [t[1] for t in tasks]
@@ -3511,8 +3468,8 @@ async def search_books(
     # Deduplicate by title similarity (prefer sources with more metadata)
     results = _deduplicate_results(results)
 
-    # Source priority: MAM > LibGen > Open Library > ABB
-    source_order = {"mam": 1, "libgen": 2, "openlib": 3, "abb": 4}
+    # Source priority: LibGen > Open Library > ABB
+    source_order = {"libgen": 2, "openlib": 3, "abb": 4}
     results.sort(key=lambda x: source_order.get(x.source, 5))
 
     # Enrich missing covers from Open Library (non-blocking, best-effort)
@@ -3528,7 +3485,7 @@ def _deduplicate_results(results: list[AudiobookResult]) -> list[AudiobookResult
     """Remove duplicate results across sources by normalizing titles."""
     seen: dict[str, AudiobookResult] = {}
     # Source priority for dedup (keep the one from the better source)
-    source_priority = {"mam": 1, "libgen": 2, "openlib": 3, "abb": 4}
+    source_priority = {"libgen": 2, "openlib": 3, "abb": 4}
 
     for r in results:
         # Normalize title for comparison
@@ -3558,12 +3515,7 @@ def _deduplicate_results(results: list[AudiobookResult]) -> list[AudiobookResult
 @app.get("/audiobook/{book_id:path}", response_model=AudiobookDetail)
 async def get_book_detail(book_id: str):
     """Get detailed information for a specific book."""
-    if book_id.startswith("mam:"):
-        if not mam_scraper:
-            raise HTTPException(status_code=500, detail="MAM scraper not configured")
-        torrent_id = book_id[4:]
-        detail = await mam_scraper.get_detail(torrent_id)
-    elif book_id.startswith("libgen:"):
+    if book_id.startswith("libgen:"):
         if not libgen_scraper:
             raise HTTPException(status_code=500, detail="LibGen scraper not configured")
         md5 = book_id[7:]
@@ -3625,38 +3577,6 @@ async def _download_ebook(req: DownloadRequest, author: str, title: str):
         logger.info(f"Ebook saved to CWA ingest via libgen: {save_path}")
         return {"status": "ok", "message": f"Ebook saved → Calibre Library ({filename})"}
 
-    elif req.source == "mam":
-        # MAM ebook: download .torrent → qBittorrent with CWA ingest path
-        if not mam_scraper:
-            raise HTTPException(status_code=500, detail="MAM scraper not configured")
-
-        tid_match = _re.search(r"tid=(\d+)", req.magnet_url) or _re.search(r"/download\.php/(\d+)", req.magnet_url)
-        if not tid_match:
-            raise HTTPException(status_code=400, detail="Invalid MAM torrent URL")
-
-        torrent_data = await mam_scraper.download_torrent_file(tid_match.group(1))
-        if not torrent_data:
-            raise HTTPException(status_code=502, detail="Failed to download .torrent file from MAM")
-
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            await client.post(
-                f"{QBITTORRENT_URL}/api/v2/auth/login",
-                data={"username": QBITTORRENT_USER, "password": QBITTORRENT_PASS},
-            )
-            resp = await client.post(
-                f"{QBITTORRENT_URL}/api/v2/torrents/add",
-                files={"torrents": ("ebook.torrent", torrent_data, "application/x-bittorrent")},
-                data={
-                    "savepath": CWA_INGEST_PATH,
-                    "category": "ebooks",
-                    "tags": "mam",
-                },
-            )
-            if resp.status_code != 200 or resp.text.strip().lower() != "ok.":
-                raise HTTPException(status_code=502, detail=f"qBittorrent rejected torrent: {resp.text}")
-
-        return {"status": "ok", "message": f"Ebook download started → Calibre Library"}
-
     elif req.source == "openlib":
         # Open Library: redirect to reading/borrowing page
         return {"status": "ok", "message": f"Open Library book — open in browser to borrow/read", "redirect": req.magnet_url}
@@ -3708,7 +3628,6 @@ async def _download_audiobook(req: DownloadRequest, author: str, title: str):
                         f"({(inflight.get('progress') or 0) * 100:.0f}% complete)"),
             )
 
-    is_mam_torrent = req.magnet_url.startswith("https://www.myanonamouse.net/")
     _prepare_audiobook_save_path(save_path)
 
     try:
@@ -3720,44 +3639,22 @@ async def _download_audiobook(req: DownloadRequest, author: str, title: str):
             if login_resp.status_code != 200:
                 raise HTTPException(status_code=502, detail=f"qBittorrent login failed: {login_resp.status_code}")
 
-            if is_mam_torrent:
-                if not mam_scraper:
-                    raise HTTPException(status_code=500, detail="MAM scraper not configured")
-
-                tid_match = _re.search(r"tid=(\d+)", req.magnet_url) or _re.search(r"/download\.php/(\d+)", req.magnet_url)
-                if not tid_match:
-                    raise HTTPException(status_code=400, detail="Invalid MAM torrent URL")
-
-                torrent_data = await mam_scraper.download_torrent_file(tid_match.group(1))
-                if not torrent_data:
-                    raise HTTPException(status_code=502, detail="Failed to download .torrent file from MAM")
-
-                resp = await client.post(
-                    f"{QBITTORRENT_URL}/api/v2/torrents/add",
-                    files={"torrents": ("audiobook.torrent", torrent_data, "application/x-bittorrent")},
-                    data={
-                        "savepath": save_path,
-                        "category": "audiobooks",
-                        "tags": "mam",
-                    },
+            hash_match = _re.search(r"btih:([a-fA-F0-9]{40})", req.magnet_url)
+            if hash_match:
+                info_hash = hash_match.group(1).lower()
+                await client.post(
+                    f"{QBITTORRENT_URL}/api/v2/torrents/delete",
+                    data={"hashes": info_hash, "deleteFiles": "false"},
                 )
-            else:
-                hash_match = _re.search(r"btih:([a-fA-F0-9]{40})", req.magnet_url)
-                if hash_match:
-                    info_hash = hash_match.group(1).lower()
-                    await client.post(
-                        f"{QBITTORRENT_URL}/api/v2/torrents/delete",
-                        data={"hashes": info_hash, "deleteFiles": "false"},
-                    )
 
-                resp = await client.post(
-                    f"{QBITTORRENT_URL}/api/v2/torrents/add",
-                    data={
-                        "urls": req.magnet_url,
-                        "savepath": save_path,
-                        "category": "audiobooks",
-                    },
-                )
+            resp = await client.post(
+                f"{QBITTORRENT_URL}/api/v2/torrents/add",
+                data={
+                    "urls": req.magnet_url,
+                    "savepath": save_path,
+                    "category": "audiobooks",
+                },
+            )
 
             if resp.status_code != 200 or resp.text.strip().lower() != "ok.":
                 raise HTTPException(status_code=502, detail=f"qBittorrent rejected torrent: {resp.text}")
@@ -4144,11 +4041,6 @@ async def _run_sync():
             save_path = t.get("save_path", "")
             if not save_path or not save_path.startswith("/audiobooks/"):
                 continue
-            # Never remove MAM torrents — keep seeding for ratio
-            tracker = t.get("tracker", "")
-            tags = t.get("tags", "")
-            if "myanonamouse" in tracker or "mam" in tags.lower():
-                continue
             if not os.path.exists(save_path):
                 logger.info(f"Sync: removing orphaned torrent '{t['name']}' (path gone: {save_path})")
                 await client.post(
@@ -4223,7 +4115,6 @@ async def web_ui():
             --accent-green: #5a8a50;
             --accent-red: #a04040;
             --accent-purple: #7a6aaa;
-            --badge-mam: #6a5acd;
             --badge-abb: #4a7a8a;
             --badge-libgen: #3a6a8a;
             --badge-openlib: #5a7a5a;
@@ -4622,7 +4513,6 @@ async def web_ui():
             font-family: var(--font-body);
         }
 
-        .badge-mam { background: var(--badge-mam); color: #fff; }
         .badge-abb { background: var(--badge-abb); color: #fff; }
         .badge-libgen { background: var(--badge-libgen); color: #fff; }
         .badge-openlib { background: var(--badge-openlib); color: #fff; }
@@ -4952,7 +4842,6 @@ async def web_ui():
             <nav class="nav-links">
                 <a href="https://audiobookshelf.viktorbarzin.me" target="_blank">Audiobookshelf</a>
                 <a href="https://calibre.viktorbarzin.me" target="_blank">Calibre Library</a>
-                <a href="#" onclick="showMamSetup(); return false;" id="mamLink" style="opacity:0.5">MAM Setup</a>
             </nav>
         </div>
     </header>
@@ -5116,7 +5005,6 @@ async def web_ui():
 
     function sourceBadge(source) {
         const m = {
-            mam: ['MAM', 'badge-mam'],
             abb: ['ABB', 'badge-abb'],
             libgen: ['LibGen', 'badge-libgen'],
             openlib: ['OpenLib', 'badge-openlib'],
@@ -5163,7 +5051,7 @@ async def web_ui():
             } else {
                 const counts = {};
                 results.forEach(b => counts[b.source] = (counts[b.source] || 0) + 1);
-                const shortNames = { mam: 'MAM', libgen: 'LibGen', openlib: 'OpenLib', abb: 'ABB' };
+                const shortNames = { libgen: 'LibGen', openlib: 'OpenLib', abb: 'ABB' };
                 const breakdown = Object.entries(counts).map(([s, c]) => `${shortNames[s] || s}: ${c}`).join(', ');
                 showStatus(`Found ${results.length} results — ${breakdown}`, 'success');
             }
@@ -5182,7 +5070,7 @@ async def web_ui():
 
     function sourceName(source) {
         const names = {
-            mam: 'MyAnonamouse', libgen: 'Library Genesis',
+            libgen: 'Library Genesis',
             openlib: 'Open Library', abb: 'AudioBookBay'
         };
         return names[source] || source;
@@ -5228,7 +5116,7 @@ async def web_ui():
     }
 
     function buildSourceFilterTabs(results) {
-        const sourceOrder = ['mam', 'libgen', 'openlib', 'abb'];
+        const sourceOrder = ['libgen', 'openlib', 'abb'];
         const present = {};
         results.forEach(b => present[b.source] = (present[b.source] || 0) + 1);
         const sources = sourceOrder.filter(s => present[s]).concat(Object.keys(present).filter(s => !sourceOrder.includes(s)));
@@ -5236,7 +5124,7 @@ async def web_ui():
         const container = document.getElementById('sourceFilterTabs');
         if (!sources.length) { container.style.display = 'none'; return; }
 
-        const shortNames = { mam: 'MAM', libgen: 'LibGen', openlib: 'OpenLib', abb: 'ABB' };
+        const shortNames = { libgen: 'LibGen', openlib: 'OpenLib', abb: 'ABB' };
         container.style.display = 'flex';
         container.innerHTML = `<button class="filter-tab ${activeSourceFilter === 'all' ? 'active' : ''}" data-source="all" onclick="setSourceFilter(this)">All Sources</button>`
             + sources.map(s => `<button class="filter-tab ${activeSourceFilter === s ? 'active' : ''}" data-source="${s}" onclick="setSourceFilter(this)">${shortNames[s] || s} (${present[s]})</button>`).join('');
@@ -5258,7 +5146,7 @@ async def web_ui():
         const el = document.getElementById('results');
         if (!results.length) { el.innerHTML = ''; return; }
 
-        const sourceOrder = ['mam', 'libgen', 'openlib', 'abb'];
+        const sourceOrder = ['libgen', 'openlib', 'abb'];
         const grouped = {};
         results.forEach(b => {
             (grouped[b.source] = grouped[b.source] || []).push(b);
@@ -5480,47 +5368,6 @@ async def web_ui():
     setInterval(refreshDownloads, 10000);
     refreshDownloads();
 
-    // MAM setup
-    async function checkMamStatus() {
-        try {
-            const r = await fetch('/mam-status');
-            const data = await r.json();
-            const link = document.getElementById('mamLink');
-            if (data.authenticated) {
-                link.style.opacity = '1';
-                link.style.color = 'var(--accent-green)';
-                link.title = 'MAM: Active';
-            } else {
-                link.style.opacity = '0.7';
-                link.style.color = 'var(--accent-red)';
-                link.title = 'MAM: Not connected — click to setup';
-            }
-        } catch(e) {}
-    }
-
-    function showMamSetup() {
-        const overlay = document.getElementById('mamSetupModal');
-        overlay.style.display = 'block';
-        const result = document.getElementById('mamResult');
-        result.textContent = 'Checking...';
-        fetch('/mam-status').then(r => r.json()).then(data => {
-            document.getElementById('mamIp').textContent = data.ip || 'unknown';
-            if (data.authenticated) {
-                document.getElementById('mamAuth').textContent = 'Active';
-                document.getElementById('mamAuth').style.color = 'var(--accent-green)';
-                result.innerHTML = 'MAM is connected and working. Dynamic seedbox IP is whitelisted.';
-            } else {
-                document.getElementById('mamAuth').textContent = 'Not connected';
-                document.getElementById('mamAuth').style.color = 'var(--accent-red)';
-                if (!data.mam_id_configured) {
-                    result.innerHTML = '<strong>Setup needed:</strong><br>1. Go to <a href="https://www.myanonamouse.net/preferences/index.php?view=security" target="_blank" style="color:var(--accent-amber)">MAM Security Preferences</a><br>2. Create a new session: ASN-locked (or IP-locked)<br>3. Enable <em>"Allow dynamic seedbox IP"</em><br>4. Copy the <code style="background:var(--bg-input);padding:2px 4px;border-radius:3px;">mam_id</code> value<br>5. Store in Vault: <code style="background:var(--bg-input);padding:2px 4px;border-radius:3px;">vault kv patch secret/servarr mam_id=YOUR_VALUE</code>';
-                } else {
-                    result.innerHTML = 'mam_id is configured but: <strong>' + esc(data.msg || 'unknown error') + '</strong>';
-                }
-            }
-        });
-    }
-
     async function loadSources() {
         try {
             const r = await fetch('/sources');
@@ -5534,22 +5381,7 @@ async def web_ui():
         } catch(e) {}
     }
     loadSources();
-    checkMamStatus();
 </script>
-
-<div id="mamSetupModal" class="modal-overlay" onclick="if(event.target===this)this.style.display='none'">
-    <div class="modal">
-        <h2>MAM Setup</h2>
-        <div style="font-size:13px;color:var(--text-dim);margin-bottom:16px;">
-            Server IP: <strong id="mamIp">...</strong> &middot;
-            Status: <strong id="mamAuth">...</strong>
-        </div>
-        <div id="mamResult" style="font-size:13px;line-height:1.7;margin-bottom:16px;"></div>
-        <div class="modal-actions">
-            <button class="btn-cancel" onclick="document.getElementById('mamSetupModal').style.display='none'">Close</button>
-        </div>
-    </div>
-</div>
 
 </body>
 </html>

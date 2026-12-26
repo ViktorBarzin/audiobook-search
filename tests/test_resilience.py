@@ -1,10 +1,7 @@
-"""Tests for SMTP retry + leftover ingest cleanup.
+"""Tests for SMTP retry.
 
-The user's pipeline failed twice: once when an orphan was emailed instead of
-the requested book (covered by test_ingest.py), and once when SMTP transiently
-disconnected on the first attempt and surfaced as a 500 to the iOS Shortcut.
-These tests pin the retry behaviour and the post-job cleanup that prevents
-partial files from leaking into subsequent jobs.
+SMTP once disconnected transiently on the first attempt and surfaced as a 500
+to the iOS Shortcut. These tests pin the retry behaviour.
 """
 
 import smtplib
@@ -13,37 +10,6 @@ from unittest.mock import MagicMock
 import pytest
 
 from backend import main as bs_main
-from backend import mam as mam_backend
-
-
-def _write(path, content=b"x" * 100_000):
-    with open(path, "wb") as f:
-        f.write(content)
-
-
-@pytest.fixture
-def ingest(tmp_path, monkeypatch):
-    monkeypatch.setattr(bs_main, "CWA_INGEST_PATH", str(tmp_path))
-    return tmp_path
-
-
-def test_current_mam_id_prefers_rotating_cookie_file(tmp_path, monkeypatch):
-    cookie_file = tmp_path / "mam_id"
-    cookie_file.write_text(" fresh-cookie\n")
-    monkeypatch.setattr(mam_backend, "MAM_ID", "stale-vault-cookie")
-    monkeypatch.setattr(mam_backend, "MAM_ID_FILE", str(cookie_file))
-
-    assert mam_backend.current_mam_id() == "fresh-cookie"
-
-
-def test_current_mam_id_falls_back_to_environment(tmp_path, monkeypatch):
-    monkeypatch.setattr(mam_backend, "MAM_ID", "vault-cookie")
-    monkeypatch.setattr(mam_backend, "MAM_ID_FILE", str(tmp_path / "missing"))
-
-    assert mam_backend.current_mam_id() == "vault-cookie"
-
-
-# ---- SMTP retry ----
 
 
 def _stub_smtp_class(side_effect_per_attempt):

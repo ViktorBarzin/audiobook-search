@@ -10,7 +10,7 @@ class AudiobookResult(BaseModel):
     size: str | None = None
     url: str
     cover_url: str | None = None
-    source: str = "abb"  # "abb" = AudioBookBay, "mam" = MyAnonamouse, "libgen", "openlib"
+    source: str = "abb"  # "abb" = AudioBookBay, "libgen", "openlib"
     content_type: str = "audiobook"  # "audiobook" or "ebook"
 
 

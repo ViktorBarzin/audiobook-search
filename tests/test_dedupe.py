@@ -65,7 +65,7 @@ def test_punctuation_difference_is_same_book():
 
 
 def test_missing_subtitle_matches_main_title():
-    # libgen/MAM often list the bare main title for the same book.
+    # libgen often list the bare main title for the same book.
     assert is_same_book("Principles", "Ray Dalio",
                         "Principles: Life and Work", "Ray Dalio")
 
