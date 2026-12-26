@@ -37,7 +37,10 @@ try:
 except ImportError:  # pragma: no cover - the image always has it
     logger.warning("pillow-heif is missing: HEIC photos cannot be opened")
 
-MODEL = "sonnet"
+# A pinned id, not the "sonnet" alias: since 2026-12-21 the alias resolves to
+# claude-sonnet-5-6, which the cluster's agent pool does not serve yet, so
+# every check failed with a 503. Go back to the alias once the pool serves 5.6.
+MODEL = "claude-sonnet-4-6"
 # Claude's image input is downscaled past this edge anyway.
 PHOTO_MAX_EDGE = 1568
 JPEG_QUALITY = 85
