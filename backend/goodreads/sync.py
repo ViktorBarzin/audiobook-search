@@ -52,30 +52,30 @@ MAX_ATTEMPTS = 3
 MAX_CANDIDATES = 3
 
 
-# Anna's Archive can't be searched automatically — it only answers a human in a
-# browser — so a miss hands Viktor a ready-made search to open.
-ANNAS_DOMAIN = "annas-archive.pk"
+# libgen's search page answers a browser as well as it answers us, so a miss
+# hands Viktor a ready-made search to open from Slack.
+LIBGEN_SEARCH_URL = "https://libgen.li/index.php"
 
 
-def annas_search_url(item: ShelfItem) -> str:
-    """A search on Anna's Archive for this book, ready to click."""
-    from urllib.parse import quote_plus
+def libgen_search_url(item: ShelfItem) -> str:
+    """A libgen search for this book, ready to click."""
+    from urllib.parse import urlencode
 
     title = re.sub(r"\s*\([^)]*\)\s*$", "", item.title or "").strip()
     query = f"{title} {author_surname(item.author)}".strip()
-    return f"https://{ANNAS_DOMAIN}/search?q={quote_plus(query)}"
+    return f"{LIBGEN_SEARCH_URL}?{urlencode({'req': query})}"
 
 
 def format_miss(item: ShelfItem, reason: str) -> str:
     """The message for a book we could not deliver.
 
-    It has a job to do: Viktor searches Anna's Archive by hand from here, so the
+    It has a job to do: Viktor searches libgen by hand from here, so the
     search link and the ISBN matter more than the wording.
     """
     lines = [
         f"🔎 *{item.title}* — {item.author}",
         f"No copy found on LibGen ({reason}). "
-        f"Search Anna's Archive: {annas_search_url(item)}",
+        f"Search LibGen: {libgen_search_url(item)}",
     ]
     if item.isbn:
         lines.append(f"ISBN {item.isbn}")
@@ -93,7 +93,7 @@ def format_rejected(item: ShelfItem, reasons: list[str]) -> str:
     lines = [
         f"🔎 *{item.title}* — {item.author}",
         f"Claude refused {noun} on LibGen (last: {reasons[-1]}). "
-        f"Search Anna's Archive: {annas_search_url(item)}",
+        f"Search LibGen: {libgen_search_url(item)}",
     ]
     if item.isbn:
         lines.append(f"ISBN {item.isbn}")
@@ -247,7 +247,7 @@ class GoodreadsSync:
         await self._say(result, "\n".join([
             f"⚠️ *{item.title}* — {item.author}",
             f"Gave up after {attempts} attempts ({exc}). "
-            f"Search Anna's Archive: {annas_search_url(item)}",
+            f"Search LibGen: {libgen_search_url(item)}",
         ]))
 
     async def _process_one(self, item: ShelfItem, result: CycleResult) -> None:

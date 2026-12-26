@@ -328,7 +328,8 @@ async def test_repeated_failures_eventually_give_up():
     assert sync.store.outcome("62") == Outcome.ERROR
     assert "62" in sync.store.known_ids(), "a book we gave up on must not be retried"
     assert ingest.attempts <= 4, "must stop hammering the source"
-    assert any("62" in m or "Strange Houses" in m for m in notifier.messages)
+    [gave_up] = [m for m in notifier.messages if "Gave up" in m]
+    assert "https://libgen.li/index.php?req=" in gave_up, "the line hands Viktor a search to open"
 
 
 # --------------------------------------------------------------------------- #

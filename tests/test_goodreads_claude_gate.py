@@ -104,7 +104,7 @@ async def test_at_most_three_candidates_are_tried_and_the_miss_names_claudes_rea
     message = notifier.messages[0]
     assert "Claude" in message
     assert "not the novel (2)" in message
-    assert "annas-archive" in message
+    assert "libgen.li/index.php?req=" in message
 
 
 async def test_a_claude_outage_defers_the_book_instead_of_spending_it():
