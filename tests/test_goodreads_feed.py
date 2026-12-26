@@ -160,3 +160,22 @@ async def test_fetch_all_returns_the_widget_books():
         items = await fetch_all(client, "33074940", "to-read")
 
     assert len({i.book_id for i in items}) == 100
+
+
+async def test_javascript_escapes_in_titles_are_undone():
+    """The widget escapes ' and $ inside its JavaScript string (seen live 2026-12-26)."""
+    books = [
+        {"title": "Seek the Traitor\\'s Son", "book_id": "1", "author": "A"},
+        {"title": "Beauty Junkies: Inside Our \\$15 Billion Obsession", "book_id": "2", "author": "B"},
+    ]
+
+    def handler(request):
+        return httpx.Response(200, text=build_widget(books))
+
+    async with make_client(handler) as client:
+        result = await fetch_shelf(client, "33074940", "to-read")
+
+    assert [i.title for i in result.items] == [
+        "Seek the Traitor's Son",
+        "Beauty Junkies: Inside Our $15 Billion Obsession",
+    ]

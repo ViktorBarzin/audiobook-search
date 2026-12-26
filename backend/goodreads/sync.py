@@ -45,7 +45,8 @@ MAX_PER_CYCLE = 10
 # about books that are not out there; infrastructure hiccups are not that, but
 # they still must not retry forever — libgen closed a connection mid-download on
 # 2026-08-16 and an unbounded retry would have hammered it every two minutes.
-MAX_ATTEMPTS = 3
+# With RETRY_SPACING_SECONDS between attempts, 6 attempts span about 15 hours.
+MAX_ATTEMPTS = 6
 
 # How many confident candidates a book may try when the Claude check refuses
 # one. Each refusal after download costs a fetch, so the list stays short.

@@ -9,6 +9,8 @@ backfill can select exactly the rows worth revisiting.
 from __future__ import annotations
 
 import logging
+import time
+from collections.abc import Callable
 from enum import Enum
 
 logger = logging.getLogger(__name__)
@@ -31,6 +33,12 @@ class Outcome(str, Enum):
 # strand the book forever; after this the work is considered abandoned and any
 # worker may take it over.
 CLAIM_TIMEOUT_SECONDS = 900
+
+# A deferred book waits this long before its next attempt. Retrying every poll
+# spent all of a book's attempts inside one outage: on 2026-12-26 libgen was
+# overloaded and the Claude check was down, and eight books gave up within an
+# hour. Spaced out, the attempts span most of a day.
+RETRY_SPACING_SECONDS = 3 * 3600
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS goodreads_seen (
@@ -59,7 +67,10 @@ CREATE TABLE IF NOT EXISTS goodreads_alert (
 class MemorySeenStore:
     """In-memory store, used by tests and by dry runs."""
 
-    def __init__(self):
+    def __init__(self, retry_spacing_s: float = 0.0,
+                 clock: Callable[[], float] = time.monotonic):
+        self._retry_spacing_s = retry_spacing_s
+        self._clock = clock
         self._rows: dict[str, dict] = {}
         self._claim_age: dict[str, float] = {}
         self._alerts: dict[str, str] = {}
@@ -73,9 +84,15 @@ class MemorySeenStore:
     def known_ids(self) -> set[str]:
         """Books needing no attention: finished, or being worked on right now.
 
-        A pending row is deliberately absent so it gets retried.
+        A pending row is absent once its retry spacing has passed, so it gets
+        retried.
         """
-        return {k for k, v in self._rows.items() if v["outcome"] != Outcome.PENDING.value}
+        now = self._clock()
+        return {
+            k for k, v in self._rows.items()
+            if v["outcome"] != Outcome.PENDING.value
+            or now - v.get("deferred_at", float("-inf")) < self._retry_spacing_s
+        }
 
     def claim(self, item) -> bool:
         """Take ownership of a book before any work starts.
@@ -121,6 +138,7 @@ class MemorySeenStore:
         row.update({"outcome": Outcome.PENDING.value, "title": item.title,
                     "author": item.author, "isbn": item.isbn, "reason": reason})
         row["attempts"] = row.get("attempts", 0) + 1
+        row["deferred_at"] = self._clock()
         return row["attempts"]
 
     def outcome(self, book_id: str) -> Outcome | None:
@@ -185,10 +203,12 @@ class PostgresSeenStore:
         with self._connection().cursor() as cur:
             cur.execute(
                 """SELECT book_id FROM goodreads_seen
-                   WHERE outcome <> %s
+                   WHERE NOT (outcome = %s
+                              AND processed_at < now() - make_interval(secs => %s))
                      AND NOT (outcome = %s
                               AND processed_at < now() - make_interval(secs => %s))""",
-                (Outcome.PENDING.value, Outcome.IN_FLIGHT.value, CLAIM_TIMEOUT_SECONDS),
+                (Outcome.PENDING.value, RETRY_SPACING_SECONDS,
+                 Outcome.IN_FLIGHT.value, CLAIM_TIMEOUT_SECONDS),
             )
             return {row[0] for row in cur.fetchall()}
 

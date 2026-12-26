@@ -58,8 +58,12 @@ class FeedResult:
     etag: str | None = None
 
 
+_JS_ESCAPE_RE = re.compile(r"\\(.)", re.S)
+
+
 def _unescape_js(text: str) -> str:
-    return text.replace('\\"', '"').replace("\\/", "/").replace("\\n", "\n")
+    """Undo JavaScript string escapes: \\n is a newline, \\x is x (\\', \\$, \\")."""
+    return _JS_ESCAPE_RE.sub(lambda m: "\n" if m.group(1) == "n" else m.group(1), text)
 
 
 def _plain_text(value: str) -> str:

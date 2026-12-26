@@ -324,12 +324,12 @@ async def test_repeated_failures_eventually_give_up():
     ingest = FlakyIngest(fail_times=99)
     sync, _, _, notifier, _ = build([item], [candidate()], store=store, ingest=ingest)
 
-    for _ in range(6):
+    for _ in range(MAX_ATTEMPTS + 3):
         await sync.process([item])
 
     assert sync.store.outcome("62") == Outcome.ERROR
     assert "62" in sync.store.known_ids(), "a book we gave up on must not be retried"
-    assert ingest.attempts <= 4, "must stop hammering the source"
+    assert ingest.attempts == MAX_ATTEMPTS, "must stop hammering the source"
     [gave_up] = [m for m in notifier.messages if "Gave up" in m]
     assert "https://libgen.li/index.php?req=" in gave_up, "the line hands Viktor a search to open"
 
