@@ -19,7 +19,7 @@ class ScriptedIngest:
         self.answers = answers
         self.calls = []
 
-    async def __call__(self, *, md5, title, author, details=None):
+    async def __call__(self, *, md5, title, author, details=None, source="libgen", url=None):
         self.calls.append({"md5": md5, "details": details})
         answer = self.answers.get(md5, {"status": "ok", "book_id": 600})
         if isinstance(answer, Exception):

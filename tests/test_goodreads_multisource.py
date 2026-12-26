@@ -1,9 +1,9 @@
 """Searching more than one source.
 
-Anna's Archive indexes more than libgen, so it is worth asking — but it has been
-403 behind DDoS-Guard from this network all day, direct and through the UK VPN
-exit alike. The rule that matters is therefore that an unreachable source costs
-nothing and changes no outcome: libgen results must still come back.
+A second source is worth asking when it holds books libgen lacks, but it may be
+unreachable (a source behind a Cloudflare challenge often is). The rule that
+matters is therefore that an unreachable source costs nothing and changes no
+outcome: libgen results must still come back.
 """
 
 import pytest
@@ -39,7 +39,7 @@ class Stub:
 
 async def test_merges_results_from_both_sources():
     primary = Stub(text_hits=[cand("a" * 32)])
-    secondary = Stub(text_hits=[cand("b" * 32, source="annas")])
+    secondary = Stub(text_hits=[cand("b" * 32, source="oceanofpdf")])
 
     results = await MultiSource([primary, secondary]).search_candidates("neuromancer")
 
@@ -64,7 +64,7 @@ async def test_all_sources_unreachable_is_reported_as_an_outage():
 
 async def test_duplicate_md5s_across_sources_are_collapsed():
     primary = Stub(text_hits=[cand("a" * 32)])
-    secondary = Stub(text_hits=[cand("a" * 32, source="annas")])
+    secondary = Stub(text_hits=[cand("a" * 32, source="oceanofpdf")])
 
     results = await MultiSource([primary, secondary]).search_candidates("neuromancer")
 
@@ -74,7 +74,7 @@ async def test_duplicate_md5s_across_sources_are_collapsed():
 
 async def test_isbn_lookup_asks_every_source():
     primary = Stub(isbn_hits=[cand("a" * 32)])
-    secondary = Stub(isbn_hits=[cand("b" * 32, source="annas")])
+    secondary = Stub(isbn_hits=[cand("b" * 32, source="oceanofpdf")])
 
     results = await MultiSource([primary, secondary]).search_by_isbn("006343315X")
 

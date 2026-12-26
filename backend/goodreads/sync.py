@@ -74,7 +74,7 @@ def format_miss(item: ShelfItem, reason: str) -> str:
     """
     lines = [
         f"🔎 *{item.title}* — {item.author}",
-        f"No copy found on LibGen ({reason}). "
+        f"No copy found on LibGen or OceanofPDF ({reason}). "
         f"Search LibGen: {libgen_search_url(item)}",
     ]
     if item.isbn:
@@ -85,14 +85,14 @@ def format_miss(item: ShelfItem, reason: str) -> str:
 def format_rejected(item: ShelfItem, reasons: list[str]) -> str:
     """Every confident candidate was refused by the Claude check.
 
-    Worded differently from a plain miss on purpose: libgen had something, and
-    Claude's reason says what was wrong with it.
+    Worded differently from a plain miss on purpose: a source had something,
+    and Claude's reason says what was wrong with it.
     """
     count = len(reasons)
     noun = "candidate" if count == 1 else f"all {count} candidates"
     lines = [
         f"🔎 *{item.title}* — {item.author}",
-        f"Claude refused {noun} on LibGen (last: {reasons[-1]}). "
+        f"Claude refused {noun} (last: {reasons[-1]}). "
         f"Search LibGen: {libgen_search_url(item)}",
     ]
     if item.isbn:
@@ -306,6 +306,7 @@ class GoodreadsSync:
                 response = await self.ingest(
                     md5=candidate.md5, title=item.title, author=item.author,
                     details=verify_details(item, candidate),
+                    source=candidate.source, url=candidate.url,
                 )
             except SourceUnavailable:
                 # Claude or the endpoint is down: the next file would meet the

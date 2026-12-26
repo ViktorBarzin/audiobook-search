@@ -113,6 +113,9 @@ class Candidate:
     source: str
     publisher: str | None = None
     year: str | None = None
+    # Where to fetch it, for a source whose files are not served by md5. Its
+    # md5 is then an id derived from this URL rather than the file's hash.
+    url: str | None = None
 
 
 @dataclass

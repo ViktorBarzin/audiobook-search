@@ -205,3 +205,89 @@ def test_without_a_verify_block_the_endpoint_behaves_as_before(endpoint):
 
     assert r.json()["status"] == "ok"
     assert verifier.calls == []
+
+
+# --- an OceanofPDF file, fetched from its page rather than by md5 ------------
+
+PIRANESI = "https://oceanofpdf.com/authors/susanna-clarke/pdf-epub-piranesi-download-85471341683/"
+
+
+@pytest.fixture
+def ocean_endpoint(monkeypatch):
+    from backend.oceanofpdf import book_id
+    from backend.goodreads.sources import SourceUnavailable
+
+    state = {"pages": [], "libgen": 0, "uploads": []}
+
+    class Ocean:
+        outage = False
+
+        async def download(self, url):
+            state["pages"].append(url)
+            if self.outage:
+                raise SourceUnavailable("Error solving the challenge")
+            return make_epub("Piranesi", "Susanna Clarke", "The Beauty of the House. " * 400), \
+                "Piranesi - Susanna Clarke.epub"
+
+    class Libgen:
+        async def download_file(self, md5):
+            state["libgen"] += 1
+            return None, None
+
+    async def uploaded(data, filename):
+        state["uploads"].append(filename)
+        return 700
+
+    async def not_a_duplicate(title, author):
+        return None
+
+    ocean = Ocean()
+    monkeypatch.setattr(bs_main, "API_KEY", "test-key")
+    monkeypatch.setattr(bs_main, "libgen_scraper", Libgen())
+    monkeypatch.setattr(bs_main, "oceanofpdf_scraper", ocean)
+    monkeypatch.setattr(bs_main, "_upload_to_calibre", uploaded)
+    monkeypatch.setattr(bs_main, "_check_cwa_duplicate", not_a_duplicate)
+    monkeypatch.setattr(bs_main, "_calibre_id_for", lambda title, author: 700)
+    monkeypatch.setattr(bs_main, "_calibre_formats_for", lambda book_id: {})
+    monkeypatch.setattr(bs_main, "GOODREADS_SHELF_ID", 0)
+    monkeypatch.setattr(bs_main, "GOODREADS_KINDLE_EMAIL", "")
+
+    def post(url=PIRANESI, md5=None):
+        body = {"md5": md5 or book_id(url), "title": "Piranesi", "author": "Susanna Clarke",
+                "source": "oceanofpdf", "url": url}
+        return TestClient(bs_main.app).post(
+            "/api/goodreads/ingest", headers={"X-Api-Key": "test-key"}, json=body,
+        )
+
+    return post, state, ocean
+
+
+def test_an_oceanofpdf_file_is_fetched_from_its_page(ocean_endpoint):
+    post, state, _ = ocean_endpoint
+
+    r = post()
+
+    assert r.status_code == 200, r.text
+    assert state["pages"] == [PIRANESI]
+    assert state["libgen"] == 0, "its id is not a file hash libgen could serve"
+    assert len(state["uploads"]) == 1 and state["uploads"][0].endswith(".epub")
+
+
+def test_an_oceanofpdf_url_must_be_the_page_its_id_names(ocean_endpoint):
+    post, state, _ = ocean_endpoint
+
+    assert post(md5="e" * 32).status_code == 400
+    assert post(url="https://evil.example/authors/a/b/", md5="e" * 32).status_code == 400
+    assert state["pages"] == []
+
+
+def test_an_oceanofpdf_outage_is_a_failed_download_not_a_claude_outage(ocean_endpoint):
+    """A 503 would hold the whole book for a Claude outage; a 502 lets the
+    poller try the next file and defer the book if none arrives."""
+    post, state, ocean = ocean_endpoint
+    ocean.outage = True
+
+    r = post()
+
+    assert r.status_code == 502
+    assert state["uploads"] == []

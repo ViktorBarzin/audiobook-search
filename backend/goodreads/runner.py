@@ -18,6 +18,7 @@ from backend.goodreads.sources import SourceUnavailable
 from backend.goodreads.store import MemorySeenStore, PostgresSeenStore
 from backend.goodreads.sync import DELAY_BETWEEN_BOOKS_S, GoodreadsSync
 from backend.libgen import LibGenScraper
+from backend.oceanofpdf import OceanOfPDF
 
 logger = logging.getLogger(__name__)
 
@@ -65,8 +66,12 @@ def build_notifier(client: httpx.AsyncClient):
 
 
 def build_ingest(client: httpx.AsyncClient):
-    async def ingest(*, md5: str, title: str, author: str, details: dict | None = None) -> dict:
-        body = {"md5": md5, "title": title, "author": author, "shelf_id": SHELF_ID}
+    async def ingest(*, md5: str, title: str, author: str, details: dict | None = None,
+                     source: str = "libgen", url: str | None = None) -> dict:
+        body = {"md5": md5, "title": title, "author": author, "shelf_id": SHELF_ID,
+                "source": source}
+        if url:
+            body["url"] = url
         if details is not None:
             # Asks the endpoint to run the Claude check before and after download.
             body["verify"] = details
@@ -118,6 +123,9 @@ async def poll_forever() -> None:
             notify=build_notifier(client),
             downloads_enabled=DOWNLOADS_ENABLED,
             delay_s=DELAY_BETWEEN_BOOKS_S,
+            # Asked only when libgen has no confident match: every OceanofPDF
+            # page costs a Cloudflare challenge through FlareSolverr.
+            fallback_source=OceanOfPDF(),
         )
 
         # Seeding reads the whole shelf, not just the newest page: everything

@@ -38,10 +38,12 @@ class FakeSource:
 class FakeIngest:
     def __init__(self, result=None):
         self.calls = []
+        self.sources = []
         self.result = result or {"status": "ok", "book_id": 501}
 
-    async def __call__(self, *, md5, title, author, details=None):
+    async def __call__(self, *, md5, title, author, details=None, source="libgen", url=None):
         self.calls.append(md5)
+        self.sources.append((source, url))
         return dict(self.result)
 
 
@@ -333,12 +335,11 @@ async def test_repeated_failures_eventually_give_up():
 
 
 # --------------------------------------------------------------------------- #
-# Anna's Archive is a fallback, not a parallel source                          #
+# OceanofPDF is a fallback, not a parallel source                              #
 #                                                                              #
-# Its session is human-maintained and lapses ~20 minutes after someone passes   #
-# the captcha, and it shares a browser with whatever else uses it. Asking it    #
-# only for the books libgen could not confidently match is both where it adds   #
-# value and the lightest way to use it.                                        #
+# Every page costs a Cloudflare challenge through FlareSolverr, about 15 s at   #
+# best. Asking it only for the books libgen could not confidently match is     #
+# both where it adds value and the lightest way to use it.                     #
 # --------------------------------------------------------------------------- #
 
 async def test_fallback_is_not_consulted_when_the_primary_matches():
@@ -353,7 +354,7 @@ async def test_fallback_is_not_consulted_when_the_primary_matches():
                          fallback_source=fallback)
     await sync.process([item])
 
-    assert fallback.text_calls == [], "libgen matched, so AA must not be asked"
+    assert fallback.text_calls == [], "libgen matched, so the fallback must not be asked"
     assert sync.store.outcome("71") == Outcome.DOWNLOADED
 
 
@@ -370,13 +371,31 @@ async def test_fallback_is_consulted_when_the_primary_finds_nothing():
                          fallback_source=fallback)
     await sync.process([item])
 
-    assert fallback.text_calls, "libgen missed, so AA should be tried"
+    assert fallback.text_calls, "libgen missed, so the fallback should be tried"
     assert ingest.calls == ["f" * 32]
     assert sync.store.outcome("72") == Outcome.DOWNLOADED
 
 
+async def test_a_fallback_file_reaches_the_ingest_with_its_source_and_url():
+    """OceanofPDF serves files by page URL, not by md5, so the ingest needs both."""
+    store = MemorySeenStore()
+    store.mark_seeded(["0"])
+    item = shelf_item("74", title="Piranesi", author="Susanna Clarke")
+    url = "https://oceanofpdf.com/authors/susanna-clarke/pdf-epub-piranesi-download-85471341683/"
+    offered = Candidate(md5="e" * 32, title="Piranesi", author="Susanna Clarke", ext="epub",
+                        language=None, size_bytes=None, source="oceanofpdf", url=url)
+
+    sync = GoodreadsSync(source=FakeSource([]), ingest=(ingest := FakeIngest()), store=store,
+                         notify=FakeNotifier(), downloads_enabled=True,
+                         fallback_source=FakeSource([offered]))
+    await sync.process([item])
+
+    assert ingest.sources == [("oceanofpdf", url)]
+    assert sync.store.outcome("74") == Outcome.DOWNLOADED
+
+
 async def test_an_unavailable_fallback_leaves_the_primary_result_alone():
-    """AA's session lapses constantly; that must never change the outcome."""
+    """A fallback stuck behind its challenge must never change the outcome."""
     from backend.goodreads.sources import SourceUnavailable
 
     store = MemorySeenStore()

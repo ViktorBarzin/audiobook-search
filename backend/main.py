@@ -25,6 +25,7 @@ from urllib.parse import unquote
 
 from backend.scraper import AudioBookBayScraper
 from backend.libgen import LibGenScraper
+from backend.oceanofpdf import OceanOfPDF, book_id as oceanofpdf_book_id, is_book_url as is_oceanofpdf_book
 from backend.openlib import OpenLibraryScraper
 from backend.goodreads.matcher import (
     ShelfItem,
@@ -41,6 +42,7 @@ from backend.goodreads.matcher import (
     normalize_title,
     select_candidate,
 )
+from backend.goodreads.sources import SourceUnavailable
 from backend.goodreads.verify import (
     ClaudeVerifier,
     OfferedFile,
@@ -112,6 +114,10 @@ SHORTCUT_STATIC_DIR = os.getenv(
 # /shortcut actually hands out.
 SHORTCUT_FILE = os.path.join(SHORTCUT_STATIC_DIR, "download-to-calibre.shortcut")
 SLACK_WEBHOOK_URL = os.getenv("SLACK_WEBHOOK_URL", "")
+
+# How long the web search waits for OceanofPDF. A Cloudflare challenge took
+# 15 s to solve on 2026-12-26 and others ran for minutes before failing.
+OCEANOFPDF_SEARCH_SECONDS = float(os.getenv("OCEANOFPDF_SEARCH_SECONDS", "45"))
 
 # Calibre-web shelf that Goodreads-sourced books are added to (0 = don't shelve).
 GOODREADS_SHELF_ID = int(os.getenv("GOODREADS_SHELF_ID", "0") or 0)
@@ -730,15 +736,17 @@ class DownloadRequest(BaseModel):
 # Global scraper instances
 scraper: AudioBookBayScraper | None = None
 libgen_scraper: LibGenScraper | None = None
+oceanofpdf_scraper: OceanOfPDF | None = None
 openlib_scraper: OpenLibraryScraper | None = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialize and cleanup scrapers."""
-    global scraper, libgen_scraper, openlib_scraper
+    global scraper, libgen_scraper, oceanofpdf_scraper, openlib_scraper
     scraper = AudioBookBayScraper()
     libgen_scraper = LibGenScraper()
+    oceanofpdf_scraper = OceanOfPDF()
     openlib_scraper = OpenLibraryScraper()
     sync_task = asyncio.create_task(_periodic_sync())
     perm_task = asyncio.create_task(_periodic_fix_ingest_permissions())
@@ -760,6 +768,8 @@ async def lifespan(app: FastAPI):
         await scraper.close()
     if libgen_scraper:
         await libgen_scraper.close()
+    if oceanofpdf_scraper:
+        await oceanofpdf_scraper.close()
     if openlib_scraper:
         await openlib_scraper.close()
 
@@ -3120,7 +3130,10 @@ async def _add_to_shelf(client: httpx.AsyncClient, shelf_id: int, book_id: int) 
 
 @app.post("/api/goodreads/ingest")
 async def goodreads_ingest(request: Request):
-    """Fetch one already-matched book by md5, import it, and shelve it.
+    """Fetch one already-matched book, import it, and shelve it.
+
+    A libgen file is fetched by its md5. An OceanofPDF file is fetched from its
+    page `url`, and its `md5` is the id derived from that URL.
 
     The Goodreads poller runs in its own pod and owns the decision of *what* to
     fetch; this endpoint owns the mechanics, because the ingest directory, the CWA
@@ -3134,10 +3147,21 @@ async def goodreads_ingest(request: Request):
     author = data.get("author") or "Unknown Author"
     shelf_id = int(data.get("shelf_id") or GOODREADS_SHELF_ID or 0)
 
+    source = (data.get("source") or "libgen").lower()
+    url = data.get("url") or ""
+
     if not _re.fullmatch(r"[a-f0-9]{32}", md5):
         raise HTTPException(status_code=400, detail="a 32-character md5 is required")
 
-    if not libgen_scraper:
+    if source == "oceanofpdf":
+        # Only a page on oceanofpdf.com, and only the one this id names.
+        if not is_oceanofpdf_book(url) or oceanofpdf_book_id(url) != md5:
+            raise HTTPException(status_code=400, detail="an OceanofPDF book page url matching the md5 is required")
+        if not oceanofpdf_scraper:
+            raise HTTPException(status_code=503, detail="OceanofPDF scraper not available")
+    elif source != "libgen":
+        raise HTTPException(status_code=400, detail=f"unknown source {source!r}")
+    elif not libgen_scraper:
         raise HTTPException(status_code=503, detail="LibGen scraper not available")
 
     try:
@@ -3165,9 +3189,17 @@ async def goodreads_ingest(request: Request):
             logger.info(f"Claude refused the record for {title!r} ({md5}): {verdict.reason}")
             return {"status": "rejected", "stage": "record", "reason": verdict.reason}
 
-    file_data, filename = await libgen_scraper.download_file(md5)
+    if source == "oceanofpdf":
+        try:
+            file_data, filename = await oceanofpdf_scraper.download(url)
+        except SourceUnavailable as e:
+            # 502, not 503: the poller tries the next file, and defers the book
+            # when none arrives, instead of waiting on a Claude outage.
+            raise HTTPException(status_code=502, detail=f"OceanofPDF unreachable: {e}")
+    else:
+        file_data, filename = await libgen_scraper.download_file(md5)
     if not file_data:
-        raise HTTPException(status_code=502, detail=f"download failed for md5 {md5}")
+        raise HTTPException(status_code=502, detail=f"download failed for {source} {md5}")
 
     if wanted is not None:
         ext = (filename or "").rsplit(".", 1)[-1] if "." in (filename or "") else offered.ext
@@ -3360,6 +3392,7 @@ async def get_sources():
     sources = {
         "abb": {"name": "AudioBookBay", "type": "audiobook", "available": scraper is not None},
         "libgen": {"name": "Library Genesis", "type": "ebook", "available": libgen_scraper is not None},
+        "oceanofpdf": {"name": "OceanofPDF", "type": "ebook", "available": oceanofpdf_scraper is not None},
         "openlib": {"name": "Open Library", "type": "ebook", "available": openlib_scraper is not None},
     }
     return sources
@@ -3444,6 +3477,11 @@ async def search_books(
     if content_type in ("all", "ebook"):
         if libgen_scraper:
             tasks.append(("libgen", libgen_scraper.search(q)))
+        if oceanofpdf_scraper:
+            # Its pages come through FlareSolverr, which has taken minutes
+            # to give up on a challenge; the page answers without it then.
+            tasks.append(("oceanofpdf", asyncio.wait_for(
+                oceanofpdf_scraper.search(q), OCEANOFPDF_SEARCH_SECONDS)))
         if openlib_scraper:
             tasks.append(("openlib", openlib_scraper.search(q)))
 
@@ -3468,8 +3506,8 @@ async def search_books(
     # Deduplicate by title similarity (prefer sources with more metadata)
     results = _deduplicate_results(results)
 
-    # Source priority: LibGen > Open Library > ABB
-    source_order = {"libgen": 2, "openlib": 3, "abb": 4}
+    # Source priority: LibGen > OceanofPDF > Open Library > ABB
+    source_order = {"libgen": 2, "oceanofpdf": 3, "openlib": 4, "abb": 5}
     results.sort(key=lambda x: source_order.get(x.source, 5))
 
     # Enrich missing covers from Open Library (non-blocking, best-effort)
@@ -3485,7 +3523,7 @@ def _deduplicate_results(results: list[AudiobookResult]) -> list[AudiobookResult
     """Remove duplicate results across sources by normalizing titles."""
     seen: dict[str, AudiobookResult] = {}
     # Source priority for dedup (keep the one from the better source)
-    source_priority = {"libgen": 2, "openlib": 3, "abb": 4}
+    source_priority = {"libgen": 2, "oceanofpdf": 3, "openlib": 4, "abb": 5}
 
     for r in results:
         # Normalize title for comparison
@@ -3520,6 +3558,10 @@ async def get_book_detail(book_id: str):
             raise HTTPException(status_code=500, detail="LibGen scraper not configured")
         md5 = book_id[7:]
         detail = await libgen_scraper.get_detail(md5)
+    elif book_id.startswith("oceanofpdf:"):
+        if not oceanofpdf_scraper:
+            raise HTTPException(status_code=500, detail="OceanofPDF scraper not configured")
+        detail = oceanofpdf_scraper.get_detail(book_id[len("oceanofpdf:"):])
     elif book_id.startswith("openlib:"):
         if not openlib_scraper:
             raise HTTPException(status_code=500, detail="Open Library scraper not configured")
@@ -3575,6 +3617,21 @@ async def _download_ebook(req: DownloadRequest, author: str, title: str):
             raise HTTPException(status_code=502, detail="LibGen download failed")
         save_path = _publish_ingest_file(file_data, filename)
         logger.info(f"Ebook saved to CWA ingest via libgen: {save_path}")
+        return {"status": "ok", "message": f"Ebook saved → Calibre Library ({filename})"}
+
+    elif req.source == "oceanofpdf":
+        if not is_oceanofpdf_book(req.magnet_url):
+            raise HTTPException(status_code=400, detail="That is not an OceanofPDF book page")
+        if not oceanofpdf_scraper:
+            raise HTTPException(status_code=500, detail="OceanofPDF scraper not configured")
+        try:
+            file_data, filename = await oceanofpdf_scraper.download(req.magnet_url)
+        except SourceUnavailable as e:
+            raise HTTPException(status_code=502, detail=f"OceanofPDF unreachable: {e}")
+        if not file_data:
+            raise HTTPException(status_code=502, detail="OceanofPDF offered no usable file")
+        save_path = _publish_ingest_file(file_data, filename)
+        logger.info(f"Ebook saved to CWA ingest via OceanofPDF: {save_path}")
         return {"status": "ok", "message": f"Ebook saved → Calibre Library ({filename})"}
 
     elif req.source == "openlib":
@@ -4116,6 +4173,7 @@ async def web_ui():
             --accent-red: #a04040;
             --accent-purple: #7a6aaa;
             --badge-abb: #4a7a8a;
+            --badge-oceanofpdf: #2e7d8a;
             --badge-libgen: #3a6a8a;
             --badge-openlib: #5a7a5a;
             --badge-audiobook: #3a6a5a;
@@ -4515,6 +4573,7 @@ async def web_ui():
 
         .badge-abb { background: var(--badge-abb); color: #fff; }
         .badge-libgen { background: var(--badge-libgen); color: #fff; }
+        .badge-oceanofpdf { background: var(--badge-oceanofpdf); color: #fff; }
         .badge-openlib { background: var(--badge-openlib); color: #fff; }
         .badge-audiobook { background: var(--badge-audiobook); color: #d0ffe0; }
         .badge-ebook { background: var(--badge-ebook); color: #ffe0d0; }
@@ -5007,6 +5066,7 @@ async def web_ui():
         const m = {
             abb: ['ABB', 'badge-abb'],
             libgen: ['LibGen', 'badge-libgen'],
+            oceanofpdf: ['OceanofPDF', 'badge-oceanofpdf'],
             openlib: ['OpenLib', 'badge-openlib'],
         };
         const [label, cls] = m[source] || [source, 'badge-abb'];
@@ -5051,7 +5111,7 @@ async def web_ui():
             } else {
                 const counts = {};
                 results.forEach(b => counts[b.source] = (counts[b.source] || 0) + 1);
-                const shortNames = { libgen: 'LibGen', openlib: 'OpenLib', abb: 'ABB' };
+                const shortNames = { libgen: 'LibGen', oceanofpdf: 'OceanofPDF', openlib: 'OpenLib', abb: 'ABB' };
                 const breakdown = Object.entries(counts).map(([s, c]) => `${shortNames[s] || s}: ${c}`).join(', ');
                 showStatus(`Found ${results.length} results — ${breakdown}`, 'success');
             }
@@ -5070,7 +5130,7 @@ async def web_ui():
 
     function sourceName(source) {
         const names = {
-            libgen: 'Library Genesis',
+            libgen: 'Library Genesis', oceanofpdf: 'OceanofPDF',
             openlib: 'Open Library', abb: 'AudioBookBay'
         };
         return names[source] || source;
@@ -5116,7 +5176,7 @@ async def web_ui():
     }
 
     function buildSourceFilterTabs(results) {
-        const sourceOrder = ['libgen', 'openlib', 'abb'];
+        const sourceOrder = ['libgen', 'oceanofpdf', 'openlib', 'abb'];
         const present = {};
         results.forEach(b => present[b.source] = (present[b.source] || 0) + 1);
         const sources = sourceOrder.filter(s => present[s]).concat(Object.keys(present).filter(s => !sourceOrder.includes(s)));
@@ -5124,7 +5184,7 @@ async def web_ui():
         const container = document.getElementById('sourceFilterTabs');
         if (!sources.length) { container.style.display = 'none'; return; }
 
-        const shortNames = { libgen: 'LibGen', openlib: 'OpenLib', abb: 'ABB' };
+        const shortNames = { libgen: 'LibGen', oceanofpdf: 'OceanofPDF', openlib: 'OpenLib', abb: 'ABB' };
         container.style.display = 'flex';
         container.innerHTML = `<button class="filter-tab ${activeSourceFilter === 'all' ? 'active' : ''}" data-source="all" onclick="setSourceFilter(this)">All Sources</button>`
             + sources.map(s => `<button class="filter-tab ${activeSourceFilter === s ? 'active' : ''}" data-source="${s}" onclick="setSourceFilter(this)">${shortNames[s] || s} (${present[s]})</button>`).join('');
@@ -5146,7 +5206,7 @@ async def web_ui():
         const el = document.getElementById('results');
         if (!results.length) { el.innerHTML = ''; return; }
 
-        const sourceOrder = ['libgen', 'openlib', 'abb'];
+        const sourceOrder = ['libgen', 'oceanofpdf', 'openlib', 'abb'];
         const grouped = {};
         results.forEach(b => {
             (grouped[b.source] = grouped[b.source] || []).push(b);
@@ -5193,7 +5253,7 @@ async def web_ui():
 
             const dest = currentContentType === 'ebook' ? 'Calibre Library' : 'Audiobookshelf';
             const via = currentContentType === 'ebook'
-                ? (currentSource === 'libgen' ? 'libgen → CWA ingest' : 'CWA auto-ingest')
+                ? (currentSource === 'libgen' || currentSource === 'oceanofpdf' ? `${sourceName(currentSource)} → CWA ingest` : 'CWA auto-ingest')
                 : 'qBittorrent';
             document.getElementById('modalDestination').innerHTML =
                 `&#8594; <strong>${dest}</strong> <span style="opacity:0.7">(${via})</span>`;
